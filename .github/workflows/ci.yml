@@ -190,14 +190,28 @@ jobs:
           # BitBake must create the schema itself, before the first Rust process.
           psql "$TEST_POSTGRES" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hashserv_handover'
           python3 tests/integration.py
+      - name: Provision isolated databases for independent test suites
+        if: matrix.suite == 'database'
+        run: |
+          # Each script generates its own first administrator credential.
+          # Do not reset a consumed bootstrap or reuse another suite's state.
+          for database in hashserv_revocation hashserv_portal hashserv_quotas; do
+            psql "$TEST_POSTGRES" -v ON_ERROR_STOP=1 -c "CREATE DATABASE $database"
+          done
       - name: In-flight revocation on SQLite and PostgreSQL
         if: matrix.suite == 'database'
+        env:
+          TEST_POSTGRES: postgres://postgres:integration@127.0.0.1:5432/hashserv_revocation
         run: timeout 90 python3 tests/revocation.py
       - name: Portal login, WSS, SSO revocation and token isolation
         if: matrix.suite == 'database'
+        env:
+          TEST_POSTGRES: postgres://postgres:integration@127.0.0.1:5432/hashserv_portal
         run: python3 tests/portal.py
       - name: Shared storage quota and rollback across replicas
         if: matrix.suite == 'database'
+        env:
+          TEST_POSTGRES: postgres://postgres:integration@127.0.0.1:5432/hashserv_quotas
         run: python3 tests/quotas.py
       - name: Compare clients and test WSS
         if: matrix.suite == 'clients'

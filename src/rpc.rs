@@ -302,7 +302,12 @@ fn stream_item(op: &str, line: &str) -> Result<String> {
     ensure!(!line.contains(['\r', '\n']), "invalid stream delimiter");
     match op {
         "exists-stream" => {
-            valid(&json!({"unihash":line}))?;
+            // Lookups may use short or legacy hashes. Publishing still
+            // requires SHA-256; hexadecimal lookup keys cannot inject frames.
+            ensure!(
+                !line.is_empty() && line.len() <= 64 && line.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid unihash query"
+            );
             Ok(line.to_owned())
         }
         "get-stream" => {
@@ -587,6 +592,10 @@ mod security_regressions {
     fn stream_items_cannot_cross_line_boundaries() -> Result<()> {
         let hash = "a".repeat(64);
         assert_eq!(stream_item("exists-stream", &hash)?, hash);
+        for short in ["a".repeat(40), "b".repeat(30)] {
+            assert_eq!(stream_item("exists-stream", &short)?, short);
+        }
+        assert!(stream_item("exists-stream", &"a".repeat(65)).is_err());
         assert_eq!(stream_item("get-stream", "method   task")?, "method task");
         for item in ["x\ny", "x\ry", "END\n", "{\"chunk-stream\":null}", ""] {
             assert!(stream_item("exists-stream", item).is_err());
