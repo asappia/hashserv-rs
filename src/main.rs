@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 mod auth;
+mod db;
 mod identity;
 mod portal;
-mod db;
 mod rpc;
 mod wire;
 use anyhow::{ensure, Context, Result};
@@ -94,10 +94,14 @@ struct Options {
     tls_key: Option<String>,
     #[arg(long)]
     migrate_only: bool,
-    #[arg(long,env="HS_PORTAL_BIND")]
+    #[arg(long, env = "HS_PORTAL_BIND")]
     portal_bind: Option<String>,
     #[arg(long)]
     no_migrate: bool,
+    #[arg(long, requires="migrate_only", conflicts_with="no_migrate")]
+    grant_roles: bool,
+    #[arg(long, requires="grant_roles")]
+    restrict_reader: bool,
 }
 struct App {
     db: db::Db,
@@ -301,9 +305,23 @@ async fn main() -> Result<()> {
         std::env::set_var("HASHSERVER_DB_PASSWORD", s);
     }
     let db = db::Db::open(&opt.database, opt.read_only, !opt.no_migrate).await?;
-    if let Some(addr)=&opt.portal_bind {
-        ensure!(!opt.read_only && !opt.migrate_only && opt.admin_user.is_none(),"portal needs a separate process");
-        return portal::serve(db,addr,opt.max_staleness).await;
+    if opt.grant_roles {
+        let grants=include_str!("../deploy/grants.sql");
+        let mut tx=db.pool.begin().await?;
+        for stmt in grants.split(';').filter(|s|!s.trim().is_empty()){
+            sqlx::query(stmt).execute(&mut *tx).await?;
+        }
+        if !opt.restrict_reader {
+            sqlx::query("GRANT SELECT ON users TO hashserv_reader").execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+    }
+    if let Some(addr) = &opt.portal_bind {
+        ensure!(
+            !opt.read_only && !opt.migrate_only && opt.admin_user.is_none(),
+            "portal needs a separate process"
+        );
+        return portal::serve(db, addr, opt.max_staleness).await;
     }
     let slots = Arc::new(Semaphore::new(opt.max_connections));
     let (queue, rx) = tokio::sync::mpsc::channel(8192);

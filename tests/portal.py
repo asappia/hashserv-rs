@@ -91,9 +91,10 @@ def login(base, code="ok"):
     assert r.status_code == 303 and callback().status_code == 403
     value = r.headers["Set-Cookie"]
     assert all(x in value for x in ("Secure", "HttpOnly", "SameSite=Lax"))
-    h = {"Cookie":value.split(";")[0]}
+    assert "__Host-hs" in r.cookies and "__Host-hs-login" not in r.cookies
+    h = {"Cookie":"__Host-hs=" + r.cookies["__Host-hs"]}
     r = requests.get(base+"/api/devices", headers=h, timeout=5)
-    assert r.headers["cache-control"] == "no-store"
+    assert r.status_code == 200 and r.headers["cache-control"] == "no-store", r.status_code
     h["X-CSRF-Token"] = r.json()["csrf"]
     return h
 

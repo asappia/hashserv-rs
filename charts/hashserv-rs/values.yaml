@@ -1,0 +1,60 @@
+image:
+  repository: hashserv-rs
+  tag: "1.0.0"
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+postgresql:
+  # internal deploys one PostgreSQL server and a persistent volume.
+  # external connects to an existing database without provisioning storage.
+  mode: internal
+  existingSecret: hashserv-database
+  database: hashserv
+  internal:
+    image: postgres:16-alpine
+    size: 10Gi
+    storageClass: ""
+    resources: {}
+  external:
+    host: ""
+    port: 5432
+    sslmode: verify-full
+    # Optional custom root CA under ca.crt
+    caSecret: ""
+    writerUser: hashserv_writer
+    readerUser: hashserv_reader
+    portalUser: hashserv_portal
+writer:
+  replicas: 1
+  # Supply admin-user and admin-password only during bootstrap.
+  bootstrapSecret: ""
+reader:
+  replicas: 1
+  managedOnly: false
+  maxStaleness: 180
+portal:
+  enabled: false
+  existingSecret: hashserv-identity
+  syncPeriod: 60
+  tokenTTL: 86400
+  publicUrl: ""
+  bitbakeEndpoint: ""
+  issuer: ""
+  clientId: ""
+  samlAlias: entra-saml
+  tenantId: ""
+  enterpriseAppId: ""
+  readerGroupId: ""
+  graphClientId: ""
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  readerHost: ""
+  portalHost: ""
+  tlsSecret: ""
+resources:
+  requests:
+    cpu: 100m
+    memory: 96Mi
+  limits:
+    memory: 512Mi

@@ -61,6 +61,9 @@ jobs:
 
           python3 compat/probe.py --server target/debug/hashserv-rs --expect-open denied
           python3 compat/check_wss.py --server target/debug/hashserv-rs
+      - name: Helm with internal and external PostgreSQL on kind
+        if: always() && !cancelled() && hashFiles('target/debug/hashserv-rs') != ''
+        run: bash tests/helm.sh
       - name: Run BitBake test cases on Rust processes
         if: success() || failure()
         run: python3 tests/upstream.py
