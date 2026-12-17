@@ -206,3 +206,18 @@ async fn unix_listener_sets_group_permissions_and_serves_bitbake_requests() -> R
     std::fs::remove_file(path)?;
     result?
 }
+
+#[tokio::test]
+async fn portal_cannot_run_inside_a_migration_process() -> Result<()> {
+    let options = Options::try_parse_from([
+        "server",
+        "--database",
+        ":memory:",
+        "--portal-bind",
+        "127.0.0.1:0",
+        "--migrate-only",
+    ])?;
+    let err = run(options).await.unwrap_err();
+    assert_eq!(err.to_string(), "portal needs a separate process");
+    Ok(())
+}

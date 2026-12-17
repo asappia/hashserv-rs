@@ -547,9 +547,8 @@ fn token_ttl_seconds(days: Option<&str>, legacy: Option<&str>) -> Result<i64> {
     Ok(seconds)
 }
 
-pub async fn serve(db: Db, addr: &str, age: i64) -> Result<()> {
-    let endpoint = setting("HS_BITBAKE_ENDPOINT")?;
-    let url = url::Url::parse(&endpoint)?;
+fn validate_endpoint(endpoint: &str) -> Result<()> {
+    let url = url::Url::parse(endpoint)?;
     ensure!(
         url.scheme() == "wss"
             && url.host().is_some()
@@ -558,14 +557,23 @@ pub async fn serve(db: Db, addr: &str, age: i64) -> Result<()> {
             && !endpoint.chars().any(char::is_whitespace),
         "expected WSS endpoint"
     );
+    Ok(())
+}
+
+fn sync_period(value: Option<&str>, age: i64) -> Result<Duration> {
+    let period = value.unwrap_or("60").parse::<i64>()?;
+    ensure!(period > 0 && period < age, "invalid sync period");
+    Ok(Duration::from_secs(period as u64))
+}
+
+pub async fn serve(db: Db, addr: &str, age: i64) -> Result<()> {
+    let endpoint = setting("HS_BITBAKE_ENDPOINT")?;
+    validate_endpoint(&endpoint)?;
     let ttl = token_ttl_seconds(
         std::env::var("HS_TOKEN_TTL_DAYS").ok().as_deref(),
         std::env::var("HS_TOKEN_TTL").ok().as_deref(),
     )?;
-    let period = std::env::var("HS_SYNC_PERIOD")
-        .unwrap_or("60".into())
-        .parse::<i64>()?;
-    ensure!(period > 0 && period < age, "invalid sync period");
+    let period = sync_period(std::env::var("HS_SYNC_PERIOD").ok().as_deref(), age)?;
     let p = Arc::new(Portal {
         db,
         id: Identity::new().await?,
@@ -587,7 +595,7 @@ pub async fn serve(db: Db, addr: &str, age: i64) -> Result<()> {
             if worker.reconcile().await.is_err() {
                 eprintln!("directory reconciliation unavailable");
             }
-            tokio::time::sleep(Duration::from_secs(period as u64)).await;
+            tokio::time::sleep(period).await;
         }
     });
     let routes = routes(p);

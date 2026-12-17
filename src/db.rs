@@ -63,7 +63,12 @@ impl Db {
             }
             url = parsed.to_string();
         }
-        let pool = AnyPoolOptions::new()
+        let mut options = AnyPoolOptions::new();
+        if url == "sqlite::memory:" {
+            // Recycling the only connection would discard the entire database.
+            options = options.idle_timeout(None).max_lifetime(None);
+        }
+        let pool = options
             .max_connections(if pg { 12 } else { 1 })
             .acquire_timeout(Duration::from_secs(4))
             .after_connect(move |conn, _| {

@@ -364,3 +364,49 @@ async fn user_pages_have_no_overlap_or_foreign_identities() -> Result<()> {
     assert!(second["next"].is_null());
     Ok(())
 }
+
+#[test]
+fn advertised_endpoint_is_secure_and_contains_no_credentials_or_whitespace() {
+    assert!(validate_endpoint("wss://cache.example.org:8686/hashserv").is_ok());
+    for invalid in [
+        "cache.example.org",
+        "ws://cache.example.org",
+        "https://cache.example.org",
+        "wss://name:secret@cache.example.org",
+        "wss://cache.example.org/new line",
+        "wss://cache.example.org/\nnext",
+    ] {
+        assert!(validate_endpoint(invalid).is_err(), "{invalid:?}");
+    }
+}
+
+#[test]
+fn reconciliation_period_must_be_shorter_than_the_grant_lifetime() -> Result<()> {
+    assert_eq!(sync_period(None, 180)?, Duration::from_secs(60));
+    assert_eq!(sync_period(Some("1"), 2)?, Duration::from_secs(1));
+    for value in ["0", "-1", "1.5", "180", "181"] {
+        assert!(sync_period(Some(value), 180).is_err());
+    }
+    assert!(sync_period(None, 60).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_sessions_and_stale_grants_cannot_issue_credentials() -> Result<()> {
+    let (p, _) = portal().await?;
+    let h = session(&p, "dev").await?;
+    let issue = json!({"action":"create","label":"laptop"});
+    sqlx::query("UPDATE hs_grants SET checked=0")
+        .execute(&p.db.pool)
+        .await?;
+    let stale = request(&p, &h, DEVICES, issue.clone()).await?;
+    assert_eq!(stale.status(), StatusCode::FORBIDDEN);
+    p.check(&subject("dev"), false).await?;
+    p.sessions.lock().unwrap().get_mut("dev").unwrap().expires = 0;
+    let expired = request(&p, &h, DEVICES, issue).await?;
+    assert_eq!(expired.status(), StatusCode::FORBIDDEN);
+    let fresh = session(&p, "dev").await?;
+    let view = api(&p, &fresh, DEVICES, Value::Null).await?;
+    assert_eq!(view["devices"], json!([]));
+    Ok(())
+}
