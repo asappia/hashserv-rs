@@ -75,6 +75,8 @@ jobs:
             git -C upstream rev-parse HEAD
             python -V
             pip freeze
+            rustc -Vv
+            sha256sum "$PREVIOUS_SERVER" "$RUST_SERVER"
             "$PREVIOUS_SERVER" --version
             "$RUST_SERVER" --version
             lscpu

@@ -168,7 +168,14 @@ impl Server {
     }
 
     pub(super) async fn serve(self: Arc<Self>, listener: TcpListener) -> Result<()> {
-        let stop = crate::shutdown();
+        self.serve_until(listener, crate::shutdown()).await
+    }
+
+    async fn serve_until(
+        self: Arc<Self>,
+        listener: TcpListener,
+        stop: impl std::future::Future<Output = ()>,
+    ) -> Result<()> {
         tokio::pin!(stop);
         let shutdown = CancellationToken::new();
         let mut tasks = JoinSet::new();

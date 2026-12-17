@@ -199,7 +199,8 @@ if __name__ == "__main__":
     baseline = subprocess.check_output([PREVIOUS, "--version"], text=True).strip()
     if baseline != "hashserv-rs 1.0.2" or PREVIOUS.samefile(BIN):
         raise ValueError("PREVIOUS_SERVER must point to a separate 1.0.2 executable")
-    info = dict(previous=baseline, database=engine, bitbake=hashserv.__version__, python=platform.python_version(),
+    info = dict(previous=baseline, database=engine, commit=os.environ.get("GITHUB_SHA"),
+                bitbake=hashserv.__version__, python=platform.python_version(),
                 rust=subprocess.check_output([BIN, "--version"], text=True).strip(),
                 cpus=len(os.sched_getaffinity(0)), rounds=args.rounds, seed_rows=SEED, batch=BATCH)
     print(info, flush=True)
