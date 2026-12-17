@@ -1,4 +1,4 @@
-"""Exercise real HTTP, signed OIDC, Graph paging, and WSS using ephemeral keys."""
+"""Exercise real HTTP, signed OIDC, SCIM, policy decisions, and WSS using ephemeral keys."""
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import base64
@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, unquote
 import uuid
 
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -23,8 +23,7 @@ from integration import ADMIN, METHOD, client, denied, digest, server
 
 private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 public = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private.public_key()))
-ids = {k: str(uuid.uuid4()) for k in ("TENANT_ID", "READER_GROUP", "ENTERPRISE_APP", "GRAPH_CLIENT")}
-oid = str(uuid.uuid4())
+principal = "build-user:17"
 state = {"mode": "normal"}
 
 
@@ -39,49 +38,58 @@ class Broker(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(data).encode())
 
     def do_POST(self):
-        form = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
-        if self.path.endswith("/oauth2/v2.0/token"):
-            assert form["grant_type"] == ["client_credentials"]
-            return self.reply({"access_token": "fixture"})
-        assert self.path.endswith("/openid-connect/token")
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/access":
+            assert self.headers["Authorization"] == "Bearer fixture"
+            request = json.loads(body)
+            assert request["iss"] == authority + "/issuer"
+            assert request["client_id"] == "portal" and request["sub"]
+            if state["mode"] == "offline":
+                return self.reply({}, 503)
+            return self.reply({"allowed":state["mode"] == "normal"})
+        form = parse_qs(body.decode())
+        assert self.path == "/sign-in/exchange"
         assert self.headers["Authorization"].startswith("Basic ")
         pkce = hashlib.sha256(form["code_verifier"][0].encode()).digest()
         assert base64.urlsafe_b64encode(pkce).decode().rstrip("=") == state["challenge"]
         now = int(time.time())
-        claims = dict(iss=authority + "/realms/fixture", sub=oid, aud="portal", azp="portal",
-                      iat=now, auth_time=now, exp=now+300, tid=ids["TENANT_ID"], oid=oid,
-                      nonce=state["nonce"], idp="entra-saml")
-        if "other" in state:
-            claims["sub"] = claims["oid"] = state["other"]
+        claims = dict(iss=authority + "/issuer", sub=state.get("other", principal),
+                      aud="portal", iat=now, auth_time=now, exp=now+300, nonce=state["nonce"])
         mode = form["code"][0]
-        if mode in ("nonce", "tid", "idp", "aud", "iss"):
+        if mode in ("nonce", "azp", "aud", "iss"):
             claims[mode] = "wrong"
+        if mode == "no-sub":
+            del claims["sub"]
         if mode == "expired":
             claims["exp"] = now-90
         key = private if mode != "signature" else rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.reply({"id_token": jwt.encode(claims, key, algorithm="RS256", headers={"kid":"a"})})
 
     def do_GET(self):
-        if self.path.endswith("/certs"):
+        if self.path == "/issuer/.well-known/openid-configuration":
+            return self.reply({"issuer":authority+"/issuer",
+                               "authorization_endpoint":authority+"/authorize",
+                               "token_endpoint":authority+"/sign-in/exchange",
+                               "jwks_uri":authority+"/public-keys"})
+        if self.path == "/public-keys":
             return self.reply({"keys":[dict(public, kid="a", use="sig")]})
         assert self.headers["Authorization"] == "Bearer fixture"
+        assert self.path.startswith("/scim/v2/Users/")
         mode = state["mode"]
         if mode == "offline":
             return self.reply({}, 503)
-        path = urlsplit(self.path).path
-        if path.endswith("/memberOf"):
-            return self.reply({"value":[], "@odata.nextLink":authority + "/v1.0/page2"})
-        if path.endswith("/page2"):
-            return self.reply({"value":[] if mode == "group" else [{"id":ids["READER_GROUP"]}]})
-        if path.endswith("/appRoleAssignedTo"):
-            return self.reply({"value":[] if mode == "assignment" else [{"principalId":ids["READER_GROUP"]}]})
-        self.reply({"accountEnabled": not (mode == "disabled" and "/users/" in path)})
+        if mode == "deleted":
+            return self.reply({}, 404)
+        user = unquote(self.path.rsplit("/", 1)[1])
+        self.reply({"id":user, "active":mode != "disabled",
+                    "groups":[] if mode == "group" else [{"value":"builders"}]})
 
 
 def login(base, code="ok"):
     r = requests.get(base+"/login", allow_redirects=False, timeout=5)
     q = parse_qs(urlsplit(r.headers["location"]).query)
-    assert q["kc_idp_hint"] == ["entra-saml"] and q["code_challenge_method"] == ["S256"]
+    assert urlsplit(r.headers["location"]).path == "/authorize"
+    assert q["code_challenge_method"] == ["S256"]
     state.update(nonce=q["nonce"][0], challenge=q["code_challenge"][0])
     cookie = r.headers["Set-Cookie"].split(";")[0]
     def callback():
@@ -117,19 +125,22 @@ def check(db, directory):
         ro = enter(server(db, "-r", "--managed-only", "--tls-cert", cert, "--tls-key", key,
                           address="wss://127.0.0.1:0", env=common))
         ro2 = enter(server(db, "-r", "--managed-only", env=common))
-        settings = {**common, **{"HS_"+k:v for k,v in ids.items()}, "HS_SAML_ALIAS":"entra-saml",
+        mixed = enter(server(db, "--mixed-auth", env=common))
+        settings = {**common, "HS_ACCESS_MODE":"scim", "HS_ACCESS_URL":authority+"/scim/v2",
+                    "HS_READER_GROUP":"builders", "HS_ACCESS_TOKEN":"fixture",
                     "HS_BITBAKE_ENDPOINT":ro, "HS_SYNC_PERIOD":"1", "HS_TEST_AUTHORITY":authority,
-                    "HS_OIDC_ISSUER":authority+"/realms/fixture", "HS_PORTAL_URL":"https://portal.invalid",
-                    "HS_OIDC_CLIENT":"portal", "HS_OIDC_SECRET":"fixture", "HS_GRAPH_SECRET":"fixture"}
+                    "HS_OIDC_ISSUER":authority+"/issuer", "HS_PORTAL_URL":"https://portal.invalid",
+                    "HS_OIDC_CLIENT":"portal", "HS_OIDC_SECRET":"fixture"}
         # Exercise the binary default on SQLite and an explicit override on PostgreSQL.
         days = 90
         if str(db).startswith("postgres"):
             days = 100
+            settings.update(HS_ACCESS_MODE="policy", HS_ACCESS_URL=authority+"/access")
             settings["HS_TOKEN_TTL_DAYS"] = str(days)
         ttl = days * 86400
         base = "http://" + enter(server(db, "--portal-bind", "127.0.0.1:0", env=settings))
         assert requests.get(base, timeout=5).status_code == 200
-        for mode in ("nonce","tid","idp","aud","iss","signature","expired"):
+        for mode in ("nonce","azp","no-sub","aud","iss","signature","expired"):
             login(base, mode)
         session = login(base)
         url = base+"/api/devices"
@@ -150,6 +161,12 @@ def check(db, directory):
         assert first["token"] not in listing.text
         assert listing.json()["ttl"] == ttl
         assert listing.json()["devices"][0]["expires"] == first["expires"]
+        with client(mixed) as publisher, client(mixed, first) as reader:
+            publisher.report_unihash("ci", METHOD, digest("ci"), digest("ci"))
+            assert reader.get_unihash(METHOD, "ci") == digest("ci")
+            assert reader.report_unihash("user", METHOD, digest("ci"), digest("other"))["unihash"] == digest("ci")
+            assert publisher.get_unihash(METHOD, "user") is None
+            denied(lambda: reader.refresh_token())
         original = session
         state["other"] = str(uuid.uuid4())
         session = login(base)
@@ -180,10 +197,11 @@ def check(db, directory):
             assert wire.readline() == b""
         with client(ro, current) as c:
             denied(lambda: c.get_taskhash(METHOD, "a"))
-        for mode in ("disabled","group","assignment","offline"):
+        failures = ["disabled","group","deleted","offline"] if days == 90 else ["assignment","offline"]
+        for mode in failures:
             session = login(base)
             device = action("create", label="test")
-            with client(ro,device) as a, client(ro2,device) as b:
+            with client(ro,device) as a, client(mixed,device) as b:
                 for reader in (a,b):
                     assert reader.get_unihash(METHOD, "a") == digest("a")
                 state["mode"] = mode
@@ -209,7 +227,7 @@ def check(db, directory):
                 assert first["token"] not in "\n".join(c.iterdump())
                 assert c.execute("SELECT count(*) FROM hs_audit WHERE action='deny'").fetchone()[0] >= 3
         print(f"{days}-day token issuance and rotation passed")
-        print("OIDC, CSRF, WSS, Graph denial, stale data and live streams on two readers passed")
+        print(settings["HS_ACCESS_MODE"], "OIDC, CSRF, WSS, revocation, stale data and mixed access passed")
 
 
 if __name__ == "__main__":

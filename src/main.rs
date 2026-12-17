@@ -82,6 +82,9 @@ struct Options {
     reuseport: bool,
     #[arg(long, requires = "read_only")]
     managed_only: bool,
+    /// Accept both native accounts and read-only portal credentials.
+    #[arg(long, conflicts_with = "managed_only")]
+    mixed_auth: bool,
     #[arg(long,env="HS_MAX_STALENESS",default_value="180",value_parser=clap::value_parser!(i64).range(2..=3600))]
     max_staleness: i64,
     #[arg(long, default_value = "512")]
@@ -293,7 +296,11 @@ async fn main() -> Result<()> {
         !opt.managed_only || (opt.read_only && anon.is_empty()),
         "managed access requires isolated reader"
     );
-    let key = if opt.managed_only {
+    ensure!(
+        !opt.mixed_auth || anon.is_empty(),
+        "mixed authentication requires anonymous access disabled"
+    );
+    let key = if opt.managed_only || opt.mixed_auth {
         device_key()?
     } else {
         vec![]

@@ -55,15 +55,15 @@ async fn audit(tx: &mut Tx<'_>, subject: &str, action: &str, name: &str) -> Resu
     Ok(())
 }
 impl Portal {
-    // A late grant can never override a denial committed during the Graph request.
-    async fn check(&self, token: &str, subject: &str, login: bool) -> Result<i64> {
+    // A late grant can never override a denial committed during the access check.
+    async fn check(&self, subject: &str, login: bool) -> Result<i64> {
         let before = now();
         let epoch = sqlx::query_scalar::<_, i64>("SELECT epoch FROM hs_grants WHERE subject=$1")
             .bind(subject)
             .fetch_optional(&self.db.pool)
             .await?
             .unwrap_or(0);
-        let allowed = self.id.entitled(token, subject).await?;
+        let allowed = self.id.entitled(subject).await?;
         let mut tx = self.db.pool.begin().await?;
         if !allowed {
             sqlx::query("INSERT INTO hs_grants(subject,checked,active) VALUES($1,$2,0) ON CONFLICT(subject) DO UPDATE SET epoch=hs_grants.epoch+1,active=0,checked=excluded.checked")
@@ -91,16 +91,12 @@ impl Portal {
         Ok(epoch.max(1))
     }
     async fn reconcile(&self) -> Result<()> {
-        let token = self.id.access_token().await?;
         let subjects=sqlx::query_scalar::<_,String>("SELECT subject FROM hs_grants WHERE active=1 AND (checked>$1 OR EXISTS(SELECT 1 FROM hs_devices d WHERE d.subject=hs_grants.subject AND revoked=0 AND expires>$2))")
             .bind(now()-900).bind(now()).fetch_all(&self.db.pool).await?;
         stream::iter(subjects)
-            .for_each_concurrent(8, |s| {
-                let token = &token;
-                async move {
-                    if self.check(token, &s, false).await.is_err() {
-                        eprintln!("directory check denied or unavailable");
-                    }
+            .for_each_concurrent(8, |s| async move {
+                if self.check(&s, false).await.is_err() {
+                    eprintln!("directory check denied or unavailable");
                 }
             })
             .await;
@@ -145,9 +141,8 @@ impl Portal {
     async fn change(&self, s: &Session, d: Action) -> Result<Value> {
         let issue = matches!(d.action.as_str(), "create" | "rotate");
         if issue {
-            let token = self.id.access_token().await?;
             ensure!(
-                self.check(&token, &s.subject, false).await? == s.epoch,
+                self.check(&s.subject, false).await? == s.epoch,
                 "access changed"
             );
         }
@@ -257,8 +252,7 @@ async fn callback(
         return Err(deny);
     }
     let subject = p.id.exchange(&c, &q.code).await.map_err(|_| deny)?;
-    let token = p.id.access_token().await.map_err(|_| deny)?;
-    let epoch = p.check(&token, &subject, true).await.map_err(|_| deny)?;
+    let epoch = p.check(&subject, true).await.map_err(|_| deny)?;
     let id = random();
     let mut sessions = p.sessions.lock().unwrap();
     sessions.retain(|_, s| s.expires > now());
@@ -370,7 +364,7 @@ pub async fn serve(db: Db, addr: &str, age: i64) -> Result<()> {
     ensure!(period > 0 && period < age, "invalid sync period");
     let p = Arc::new(Portal {
         db,
-        id: Identity::new()?,
+        id: Identity::new().await?,
         endpoint,
         key: crate::device_key()?,
         age,

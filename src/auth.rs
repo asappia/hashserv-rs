@@ -72,6 +72,7 @@ pub struct User {
     pub name: Option<String>,
     perms: Vec<String>,
     stamp: String,
+    pub managed: bool,
 }
 impl User {
     pub fn can(&self, app: &App, perm: &str) -> bool {
@@ -88,7 +89,7 @@ impl User {
         Ok(())
     }
     async fn find(app: &App, name: &str) -> Result<Option<Self>> {
-        if app.opt.managed_only {
+        if app.opt.managed_only || (app.opt.mixed_auth && name.starts_with("dev-")) {
             let now = Utc::now().timestamp();
             let stamp=sqlx::query_scalar::<_,String>("SELECT d.verifier FROM hs_devices d JOIN hs_grants g ON d.subject=g.subject WHERE d.username=$1 AND d.revoked=0 AND d.expires>$2 AND g.active=1 AND g.checked>=$3 AND g.checked<=$4")
                 .bind(name).bind(now).bind(now-app.opt.max_staleness).bind(now+5).fetch_optional(&app.db.pool).await?;
@@ -96,6 +97,7 @@ impl User {
                 name: Some(name.into()),
                 perms: vec!["@read".into()],
                 stamp,
+                managed: true,
             }))
         } else {
             let row = sqlx::query("SELECT token,permissions FROM users WHERE username=$1")
@@ -112,6 +114,7 @@ impl User {
                         .collect(),
                 )?,
                 stamp: r.try_get("token")?,
+                managed: false,
             }))
         }
     }
@@ -128,7 +131,7 @@ impl User {
         let name = field(d, "username")?;
         let secret = field(d, "token")?;
         if let Some(u) = Self::find(app, name).await? {
-            let check = if app.opt.managed_only {
+            let check = if u.managed {
                 verifier(&app.key, name, secret)
             } else {
                 hash(u.stamp.split(':').nth(1).unwrap_or(""), secret)
@@ -152,6 +155,14 @@ impl User {
         if !(matches!(op, "refresh-token" | "delete-user" | "get-user") && own == Some(&name)) {
             self.require(app, "@user-admin")?;
         }
+        ensure!(
+            !self.managed || op == "get-user",
+            "manage personal credentials in the portal"
+        );
+        ensure!(
+            !app.opt.mixed_auth || !name.starts_with("dev-") || self.managed,
+            "reserved device namespace"
+        );
         let pool = &app.db.pool;
         let mut result = json!({"username":name});
         match op {

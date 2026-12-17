@@ -62,8 +62,8 @@ def viewport(browser, width, height):
         value: {writeText: async text => { window.testClipboard = text; }}
     });""")
     page.goto(origin)
-    expect(page.get_by_text("Sign in with SAML",exact=False)).to_be_visible()
-    assert " ".join(page.locator("body").inner_text().split()) == "# hashserv-rs Sign in with SAML"
+    expect(page.get_by_text("Sign in with SSO",exact=False)).to_be_visible()
+    assert " ".join(page.locator("body").inner_text().split()) == "# hashserv-rs Sign in with SSO"
     expect(page.locator("#account")).to_be_hidden()
     check_layout("login")
     signed_in = True

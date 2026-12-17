@@ -108,7 +108,7 @@ jobs:
       - name: Shared databases, migration, rollback and concurrent writers
         if: matrix.suite == 'database'
         run: python3 tests/integration.py
-      - name: Portal login, WSS, Graph revocation and token isolation
+      - name: Portal login, WSS, SSO revocation and token isolation
         if: matrix.suite == 'database'
         run: python3 tests/portal.py
       - name: Compare clients and test WSS

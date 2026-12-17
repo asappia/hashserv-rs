@@ -281,7 +281,7 @@ async fn stream(app: &App, user: &User, w: &mut Wire, op: &str) -> Result<()> {
     }
 }
 async fn watch(app: &App, user: &User) -> Result<()> {
-    if !app.opt.managed_only || user.name.is_none() {
+    if !user.managed {
         std::future::pending::<()>().await;
     }
     loop {
@@ -316,7 +316,7 @@ pub async fn run(app: &App, w: &mut Wire) -> Result<()> {
             "report-equiv" | "reset-stats" | "backfill-wait" | "remove" | "gc-mark"
             | "gc-mark-stream" | "gc-sweep" | "gc-status" | "clean-unused" | "refresh-token"
             | "set-user-perms" | "new-user" | "delete-user"
-                if !app.opt.read_only =>
+                if !app.opt.read_only && !user.managed =>
             {
                 ()
             }
