@@ -55,6 +55,7 @@ async fn portal() -> Result<(Shared, Arc<AtomicBool>)> {
         endpoint: "wss://cache.example.org".into(),
         key: vec![42; 32],
         age: 180,
+        lifecycle: Lifecycle::load()?,
         ttl: token_ttl_seconds(Some("100"), None)?,
         admins: HashSet::from(["admin".to_owned()]),
         stats: Default::default(),
@@ -266,6 +267,8 @@ async fn login_consumes_state_once_and_logout_needs_the_session_csrf_token() -> 
         c.state.clone()
     };
     let callback = format!("/callback?code=example&state={state}");
+    let unrelated = request(&p, &h, "/callback?code=unrelated&state=wrong", Value::Null).await?;
+    assert_eq!(unrelated.status(), StatusCode::FORBIDDEN);
     let success = request(&p, &h, &callback, Value::Null).await?;
     assert_eq!(success.status(), StatusCode::SEE_OTHER);
     assert_eq!(success.headers()["location"], "/");
@@ -327,7 +330,7 @@ async fn stats_count_distinct_hashes_and_share_a_snapshot_across_users() -> Resu
 async fn portal_serves_static_assets_with_security_headers_and_checks_readiness() -> Result<()> {
     let (p, _) = portal().await?;
     let h = HeaderMap::new();
-    for path in ["/", "/app.js", "/main.css", "/ready"] {
+    for path in ["/", "/app.js", "/main.css"] {
         let r = request(&p, &h, path, Value::Null).await?;
         assert_eq!(r.status(), StatusCode::OK);
         assert_eq!(r.headers()["x-content-type-options"], "nosniff");
@@ -337,9 +340,21 @@ async fn portal_serves_static_assets_with_security_headers_and_checks_readiness(
     }
     let large = request(&p, &h, DEVICES, json!({"label":"a".repeat(4096)})).await?;
     assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    for path in ["/ready", "/metrics"] {
+        assert_eq!(
+            request(&p, &h, path, Value::Null).await?.status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    let probe = crate::metrics_routes(p.db.clone(), None, true, None)?;
+    let ready = || {
+        probe
+            .clone()
+            .oneshot(Request::get("/ready").body(Body::empty()).unwrap())
+    };
+    assert_eq!(ready().await?.status(), StatusCode::OK);
     p.db.pool.close().await;
-    let down = request(&p, &h, "/ready", Value::Null).await?;
-    assert_eq!(down.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(ready().await?.status(), StatusCode::SERVICE_UNAVAILABLE);
     Ok(())
 }
 
@@ -431,7 +446,8 @@ async fn login_capacity_is_fair_and_forwarding_requires_a_trusted_peer() -> Resu
     let denied = request(&p, &start(33), "/login", Value::Null).await?;
     assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
     let peer = "127.0.0.1".parse()?;
-    Arc::get_mut(&mut p).unwrap().trusted_proxies.insert(peer);
+    Arc::get_mut(&mut p).unwrap().trusted_proxies =
+        crate::proxy::Proxies::parse(r#"["127.0.0.1"]"#, "x-real-ip")?;
     let other = request(&p, &start(34), "/login", Value::Null).await?;
     assert_eq!(other.status(), StatusCode::SEE_OTHER);
     let mut logins = p.challenges.lock().unwrap();
@@ -467,5 +483,81 @@ async fn private_inventory_and_csrf_failure_responses_are_consistent() -> Result
     }
     assert!(lengths.iter().all(|n| *n == lengths[0]));
     p.session(&h, true).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn lifecycle_limits_preserve_revocation_and_bound_audit_and_device_history() -> Result<()> {
+    let (mut p, _) = portal().await?;
+    Arc::get_mut(&mut p).unwrap().lifecycle = Lifecycle {
+        changes: 4,
+        devices: 1,
+        audit_rows: 2,
+    };
+    let alice = session(&p, "alice").await?;
+    let user = p.session(&alice, true).await?;
+    sqlx::query("INSERT INTO hs_publishers(subject) VALUES($1)")
+        .bind(&user.subject)
+        .execute(&p.db.pool)
+        .await?;
+    let create = json!({"action":"create","label":"builder","scope":"write"});
+    let first = api(&p, &alice, DEVICES, create.clone()).await?;
+    assert_eq!(
+        request(&p, &alice, DEVICES, create.clone()).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    api(
+        &p,
+        &alice,
+        DEVICES,
+        json!({"action":"revoke","username":first["username"]}),
+    )
+    .await?;
+    let second = api(
+        &p,
+        &alice,
+        DEVICES,
+        json!({"action":"create","label":"replacement"}),
+    )
+    .await?;
+    assert_ne!(first["username"], second["username"]);
+    let rotate = json!({"action":"rotate","username":second["username"]});
+    let (a, b) = tokio::join!(
+        request(&p, &alice, DEVICES, rotate.clone()),
+        request(&p, &alice, DEVICES, rotate)
+    );
+    let mut codes = [a?.status().as_u16(), b?.status().as_u16()];
+    codes.sort();
+    assert_eq!(codes, [200, 403]);
+    api(
+        &p,
+        &alice,
+        DEVICES,
+        json!({"action":"revoke","username":second["username"]}),
+    )
+    .await?;
+    assert_eq!(
+        request(&p, &alice, DEVICES, create.clone()).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    for (table, expected) in [
+        ("hs_devices", 1),
+        ("hs_write_tokens", 0),
+        ("hs_audit", 2),
+        ("hs_lifecycle", 1),
+    ] {
+        let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(&p.db.pool)
+            .await?;
+        assert_eq!(n, expected, "{table}");
+    }
+    let n: i64 = sqlx::query_scalar("SELECT events FROM hs_audit_rollup WHERE action='revoke'")
+        .fetch_one(&p.db.pool)
+        .await?;
+    assert_eq!(n, 2);
+    sqlx::query("UPDATE hs_lifecycle SET since=0")
+        .execute(&p.db.pool)
+        .await?;
+    api(&p, &alice, DEVICES, create).await?;
     Ok(())
 }

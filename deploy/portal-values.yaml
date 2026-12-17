@@ -10,6 +10,8 @@ portal:
   readerGroupId: build-readers
 ingress:
   enabled: true
+  # Documentation address only. Replace before installing, or layer an AKS profile.
+  trustedProxies: ["192.0.2.10"]
   server: reader
   serverHost: hashes.example.org
   portalHost: credentials.example.org

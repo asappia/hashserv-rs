@@ -365,6 +365,29 @@ async fn request(app: &App, w: &mut Wire, user: &mut User) -> Result<()> {
             if !app.opt.read_only && !user.managed => {}
         _ => anyhow::bail!("unrecognized command"),
     }
+    // Reserve before loading output metadata. Hold through the entire write
+    // (including chunked replies) so clients cannot queue materialized records.
+    let full = match op.as_str() {
+        "get" => d["all"] == true || app.opt.upstream.is_some(),
+        "report" => app.opt.read_only || !user.can(app, "@report") || app.opt.upstream.is_some(),
+        "get-outhash" | "get-all-users" => true,
+        _ => false,
+    };
+    let _reply = if full {
+        Some(
+            timeout(Duration::from_secs(30), async {
+                let local = w.reply_slot().await?;
+                let global = app
+                    .full_replies
+                    .acquire_many(crate::wire::REPLY_RESERVATION)
+                    .await?;
+                Ok::<_, anyhow::Error>((local, global))
+            })
+            .await??,
+        )
+    } else {
+        None
+    };
     let start = Instant::now();
     let res = if op.ends_with("-stream") {
         tokio::select! {
@@ -384,7 +407,12 @@ async fn request(app: &App, w: &mut Wire, user: &mut User) -> Result<()> {
         r.map(Some)
     };
     match res {
-        Ok(Some(v)) => w.write(&v).await?,
+        Ok(Some(v)) => {
+            if matches!(op.as_str(), "auth" | "become-user") {
+                w.assign(&app.accounts, user.account().context("missing account")?)?;
+            }
+            timeout(Duration::from_secs(30), w.write(&v)).await??;
+        }
         Ok(None) => (),
         Err(e) => {
             app.errors.fetch_add(1, Ordering::Relaxed);

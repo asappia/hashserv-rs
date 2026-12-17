@@ -24,6 +24,7 @@ mod db;
 mod identity;
 mod limits;
 mod portal;
+mod proxy;
 mod rpc;
 mod wire;
 use anyhow::{ensure, Context, Result};
@@ -112,6 +113,14 @@ struct Options {
     max_staleness: i64,
     #[arg(long, env = "HS_MAX_CONNECTIONS", default_value = "512")]
     max_connections: usize,
+    #[arg(long, env = "HS_CONNECTIONS_PER_ACCOUNT", default_value = "128")]
+    connections_per_account: usize,
+    #[arg(long, env = "HS_SESSION_SECONDS", default_value = "86400", value_parser=clap::value_parser!(u64).range(1..=31536000))]
+    session_seconds: u64,
+    #[arg(long, env = "HS_TRUSTED_PROXY_IPS", default_value = "[]")]
+    trusted_proxy_ips: String,
+    #[arg(long, env = "HS_PROXY_HEADER", default_value = "x-real-ip")]
+    proxy_header: String,
     #[arg(long, env = "HS_PENDING_PER_IP", default_value = "16")]
     pending_per_ip: usize,
     #[arg(long, env = "HS_LOGIN_SECONDS", default_value = "15")]
@@ -120,6 +129,11 @@ struct Options {
     inflight_bytes: usize,
     #[arg(long, env = "HS_PRIVATE_STATS", value_parser = clap::builder::BoolishValueParser::new())]
     private_stats: bool,
+    /// Kubelet exec probe for the pod-local listener in distroless images.
+    #[arg(long, value_parser = ["live","ready"])]
+    probe: Option<String>,
+    #[arg(long, env = "HS_LIVE_BIND")]
+    live_bind: Option<String>,
     #[arg(long, env = "HS_METRICS_BIND")]
     metrics_bind: Option<String>,
     #[arg(long)]
@@ -148,16 +162,29 @@ struct App {
     stats: Mutex<rpc::Stats>,
     requests: AtomicU64,
     errors: AtomicU64,
+    proxies: proxy::Proxies,
+    accounts: Arc<limits::Accounts>,
+    upgrades: Arc<Semaphore>,
+    // Two full 16 MiB records with room for decoding, encoding and transport copies.
+    full_replies: Semaphore,
     slots: Arc<Semaphore>,
     admission: Arc<limits::Admission>,
     inflight: Arc<Semaphore>,
     queue: tokio::sync::mpsc::Sender<rpc::Work>,
 }
 impl App {
-    fn new(db: db::Db, opt: Options, anon: Vec<String>, key: Vec<u8>) -> Arc<Self> {
+    fn new(db: db::Db, opt: Options, anon: Vec<String>, key: Vec<u8>) -> Result<Arc<Self>> {
         let slots = Arc::new(Semaphore::new(opt.max_connections));
         let (queue, rx) = tokio::sync::mpsc::channel(8192);
         let app = Arc::new(App {
+            proxies: proxy::Proxies::parse(&opt.trusted_proxy_ips, &opt.proxy_header)?,
+            accounts: limits::Accounts::new(
+                opt.max_connections,
+                opt.connections_per_account,
+                opt.inflight_bytes,
+            ),
+            upgrades: Arc::new(Semaphore::new((opt.max_connections / 8).clamp(1, 32))),
+            full_replies: Semaphore::new(2 * wire::REPLY_RESERVATION as usize),
             admission: limits::Admission::new(
                 opt.max_connections,
                 opt.pending_per_ip,
@@ -177,7 +204,7 @@ impl App {
             errors: AtomicU64::new(0),
         });
         tokio::spawn(rpc::backfill(Arc::downgrade(&app), rx));
-        app
+        Ok(app)
     }
 }
 
@@ -219,23 +246,97 @@ fn tls(opt: &Options) -> Result<TlsAcceptor> {
             .with_single_cert(certs, key)?,
     )))
 }
-async fn metrics(app: Arc<App>, bind: &str) -> Result<()> {
+async fn metrics(db: db::Db, app: Option<Arc<App>>, bind: &str) -> Result<()> {
     let listener = TcpListener::bind(bind).await?;
-    let routes = metrics_routes(app);
+    let token = std::env::var("HS_METRICS_TOKEN").ok();
+    let routes = metrics_routes(db, app, listener.local_addr()?.ip().is_loopback(), token)?;
     tokio::spawn(async move {
         let _ = axum::serve(listener, routes).await;
     });
     Ok(())
 }
-fn metrics_routes(app: Arc<App>) -> Router {
-    let db = app.db.clone();
-    Router::new().route("/live",get(||async{"ok"}))
-        .route("/ready",get(move||async move{
-            if sqlx::query("SELECT 1 FROM unihashes_v3 LIMIT 1").execute(&db.pool).await.is_ok(){StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE}
-        })).route("/metrics",get(move||async move{
+
+fn metrics_routes(
+    db: db::Db,
+    app: Option<Arc<App>>,
+    local: bool,
+    token: Option<String>,
+) -> Result<Router> {
+    let query = if app.is_some() {
+        "SELECT 1 FROM unihashes_v3 LIMIT 1"
+    } else {
+        "SELECT 1 FROM hs_grants LIMIT 1"
+    };
+    let mut private = Router::new().route(
+        "/ready",
+        get(move || async move {
+            if sqlx::query(query).execute(&db.pool).await.is_ok() {
+                StatusCode::OK
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        }),
+    );
+    if let Some(app) = app {
+        private = private.route("/metrics",get(move||async move{
             format!("hashserv_requests_total {}\nhashserv_errors_total {}\nhashserv_connections {}\nhashserv_backfill_pending {}\n",app.requests.load(Ordering::Relaxed),app.errors.load(Ordering::Relaxed),app.opt.max_connections-app.slots.available_permits(),app.queue.max_capacity()-app.queue.capacity())
-        }))
+        }));
+    }
+    if let Some(secret) = token {
+        ensure!(
+            secret.len() >= 32 && secret.bytes().all(|b| b.is_ascii_graphic()),
+            "invalid telemetry token"
+        );
+        let bearer = Arc::new(format!("Bearer {secret}"));
+        private = private.route_layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let expected = bearer.clone();
+                async move {
+                    let valid = request
+                        .headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|s| auth::eq(s, &expected));
+                    if valid {
+                        Ok(next.run(request).await)
+                    } else {
+                        Err(StatusCode::UNAUTHORIZED)
+                    }
+                }
+            },
+        ));
+    } else {
+        ensure!(local, "non-loopback telemetry requires HS_METRICS_TOKEN");
+    }
+    Ok(private.route("/live", get(|| async { "ok" })))
 }
+
+async fn probe(path: &str) -> Result<()> {
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(2))
+        .build()?
+        .get(format!("http://127.0.0.1:9090/{path}"))
+        .send()
+        .await?;
+    ensure!(response.status() == StatusCode::OK, "probe failed");
+    Ok(())
+}
+
+// Never reflect protocol fields, credentials, URLs or control characters to logs.
+fn debug_reason(e: &anyhow::Error) -> &'static str {
+    if e.is::<sqlx::Error>() {
+        "storage error"
+    } else if e.is::<std::io::Error>() {
+        "I/O error"
+    } else if e.is::<tokio::time::error::Elapsed>() {
+        "timeout"
+    } else {
+        "protocol or authorization error"
+    }
+}
+
 fn spawn<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
     app: Arc<App>,
     io: T,
@@ -243,8 +344,17 @@ fn spawn<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
     tls: Option<TlsAcceptor>,
     peer: Option<std::net::IpAddr>,
 ) {
-    let pending = if app.anon.is_empty() {
-        let Some(ticket) = app.admission.admit(peer) else {
+    let proxy = peer.filter(|ip| ws && app.proxies.trusted(*ip));
+    let upgrade = if proxy.is_some() {
+        let Ok(ticket) = app.upgrades.clone().try_acquire_owned() else {
+            return;
+        };
+        Some(ticket)
+    } else {
+        None
+    };
+    let mut pending = if app.anon.is_empty() {
+        let Some(ticket) = app.admission.admit(peer.filter(|_| proxy.is_none())) else {
             return;
         };
         Some(ticket)
@@ -258,19 +368,43 @@ fn spawn<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
         let _hold = permit;
         let budget = limits::Budget::new(app.inflight.clone(), pending.is_some());
         let init = async {
-            let mut wire = match tls {
-                Some(a) => Wire::bounded(a.accept(io).await?, true, budget).await?,
-                None => Wire::bounded(io, ws, budget).await?,
+            let mut client = peer;
+            let mut wire = if let Some(ip) = proxy {
+                let (wire, actual) = match tls {
+                    Some(a) => Wire::proxied(a.accept(io).await?, budget, &app.proxies, ip).await?,
+                    None => Wire::proxied(io, budget, &app.proxies, ip).await?,
+                };
+                if let Some(ticket) = pending.as_mut() {
+                    ticket.attribute(actual)?;
+                }
+                client = Some(actual);
+                wire
+            } else {
+                match tls {
+                    Some(a) => Wire::bounded(a.accept(io).await?, true, budget).await?,
+                    None => Wire::bounded(io, ws, budget).await?,
+                }
             };
+            drop(upgrade);
+            if let Some(ip) = client {
+                wire.bind_source(&app.accounts, ip)?;
+            }
+            if pending.is_none() {
+                wire.assign(
+                    &app.accounts,
+                    format!("anonymous:{:?}", client.map(limits::source)),
+                )?;
+            }
             wire.handshake().await?;
             Ok::<_, anyhow::Error>(wire)
         };
         let setup = Duration::from_secs(15.min(app.opt.login_seconds));
         if let Ok(Ok(mut wire)) = timeout(setup, init).await {
             wire.finish(pending.is_none());
-            if let Err(e) = rpc::run(&app, &mut wire, pending).await {
-                if app.opt.log.eq_ignore_ascii_case("debug") && e.to_string() != "EOF" {
-                    eprintln!("connection ended: {}", e);
+            let lifetime = Duration::from_secs(app.opt.session_seconds);
+            if let Ok(Err(e)) = timeout(lifetime, rpc::run(&app, &mut wire, pending)).await {
+                if app.opt.log.eq_ignore_ascii_case("debug") {
+                    eprintln!("connection ended: {}", debug_reason(&e));
                 }
             }
         }
@@ -367,9 +501,13 @@ async fn main() -> Result<()> {
 
 /// Validate the selected role before migrating, serving HTTP or accepting BitBake clients.
 async fn run(opt: Options) -> Result<()> {
+    if let Some(path) = &opt.probe {
+        return probe(path).await;
+    }
     ensure!(
         (1..=65536).contains(&opt.max_connections)
             && opt.pending_per_ip > 0
+            && opt.connections_per_account > 0
             && (1..=300).contains(&opt.login_seconds)
             && (1..=Semaphore::MAX_PERMITS).contains(&opt.inflight_bytes),
         "invalid resource limits"
@@ -422,14 +560,25 @@ async fn run(opt: Options) -> Result<()> {
         }
         tx.commit().await?;
     }
+    if let Some(bind) = &opt.live_bind {
+        let listener = TcpListener::bind(bind).await?;
+        tokio::spawn(async move {
+            let routes = Router::new().route("/live", get(|| async { "ok" }));
+            let _ = axum::serve(listener, routes).await;
+        });
+    }
     if let Some(addr) = &opt.portal_bind {
         ensure!(
             !opt.read_only && !opt.migrate_only && opt.admin_user.is_none(),
             "portal needs a separate process"
         );
-        return portal::serve(db, addr, opt.max_staleness, opt.private_stats).await;
+        let proxies = proxy::Proxies::parse(&opt.trusted_proxy_ips, &opt.proxy_header)?;
+        if let Some(bind) = &opt.metrics_bind {
+            metrics(db.clone(), None, bind).await?;
+        }
+        return portal::serve(db, addr, opt.max_staleness, opt.private_stats, proxies).await;
     }
-    let app = App::new(db, opt, anon, key);
+    let app = App::new(db, opt, anon, key)?;
     if let (Some(n), Some(p)) = (&app.opt.admin_user, &app.opt.admin_password) {
         auth::bootstrap(&app, n, p).await?;
     }
@@ -437,7 +586,7 @@ async fn run(opt: Options) -> Result<()> {
         return Ok(());
     }
     if let Some(addr) = &app.opt.metrics_bind {
-        metrics(app.clone(), addr).await?;
+        metrics(app.db.clone(), Some(app.clone()), addr).await?;
     }
     listen(app).await
 }

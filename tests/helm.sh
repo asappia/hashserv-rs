@@ -6,7 +6,7 @@ helm lint --strict "$chart"
 helm template demo "$chart" > /tmp/internal.yaml
 helm template demo "$chart" --set postgresql.mode=external,postgresql.external.host=pg.example.org,postgresql.external.caSecret=db-root > /tmp/external.yaml
 helm template demo "$chart" -f deploy/portal-values.yaml > /tmp/portal.yaml
-helm template demo "$chart" -f deploy/portal-values.yaml --set portal.tokenTTLDays=100,limits.writerRows=9,limits.privateStats=true --set-json 'portal.trustedProxyIPs=["192.0.2.1"]' > /tmp/portal100.yaml
+helm template demo "$chart" -f deploy/portal-values.yaml --set portal.tokenTTLDays=100,limits.writerRows=9,limits.privateStats=true --set-json 'ingress.trustedProxies=["192.0.2.1"]' > /tmp/portal100.yaml
 if helm template bad "$chart" --set limits.writerRows=0 >/dev/null 2>&1; then exit 1; fi
 if helm template bad "$chart" -f deploy/portal-values.yaml --set portal.tokenTTLDays=0 >/dev/null 2>&1; then exit 1; fi
 if helm template bad "$chart" -f deploy/portal-values.yaml --set portal.adminSubjects=admin >/dev/null 2>&1; then exit 1; fi
@@ -24,6 +24,13 @@ digest="sha256:$(printf 'a%.0s' {1..64})"
 helm template demo "$chart" -f deploy/portal-values.yaml --set-string image.digest="$digest" > /tmp/digest.yaml
 helm template demo "$chart" --set servers.mirror.mode=readOnly --set-string image.digest="$digest" > /tmp/migrate.yaml
 if helm template bad "$chart" --set-string image.digest=sha256:bad >/dev/null 2>&1; then exit 1; fi
+for ingress in aks-ingress aks-traefik; do
+  helm template demo "$chart" -f deploy/portal-values.yaml -f "deploy/$ingress.yaml" > "/tmp/$ingress.yaml"
+done
+for bad in '[]' '["0.0.0.0/0"]' '["::/0"]'; do
+  if helm template bad "$chart" -f deploy/portal-values.yaml --set-json "ingress.trustedProxies=$bad" >/dev/null 2>&1; then exit 1; fi
+done
+if helm template bad "$chart" -f deploy/portal-values.yaml --set ingress.clientHeader=forwarded >/dev/null 2>&1; then exit 1; fi
 python3 tests/render.py
 if helm template bad "$chart" --set postgresql.mode=external >/dev/null 2>&1; then exit 1; fi
 helm package "$chart" -d target
@@ -64,6 +71,15 @@ python3 tests/cluster.py
 kubectl exec local-hashserv-postgres-0 -- sh -ec '
   export PGPASSWORD="$PORTAL_PASSWORD"
   psql -h 127.0.0.1 -U hashserv_portal -d hashserv -v ON_ERROR_STOP=1 -c "SELECT * FROM hs_hash_stats"
+  psql -h 127.0.0.1 -U hashserv_portal -d hashserv -v ON_ERROR_STOP=1 -c "
+    BEGIN;
+    SELECT count(subject) FROM hs_audit;
+    SELECT changes FROM hs_lifecycle LIMIT 1;
+    SELECT events FROM hs_audit_rollup LIMIT 1;
+    DELETE FROM hs_write_tokens WHERE false;
+    DELETE FROM hs_devices WHERE false;
+    ROLLBACK;"
+  if psql -h 127.0.0.1 -U hashserv_portal -d hashserv -c "DELETE FROM hs_audit WHERE false" 2>/dev/null; then exit 1; fi
   if psql -h 127.0.0.1 -U hashserv_portal -d hashserv -c "SELECT * FROM unihashes_v3 LIMIT 1" 2>/dev/null; then exit 1; fi
 '
 helm uninstall remote local

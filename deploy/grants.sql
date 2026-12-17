@@ -6,5 +6,7 @@ GRANT SELECT ON hs_publishers, hs_write_tokens TO hashserv_reader;
 GRANT SELECT, INSERT, DELETE ON hs_publishers TO hashserv_portal;
 GRANT SELECT, INSERT ON hs_write_tokens TO hashserv_portal;
 GRANT SELECT ON hs_hash_stats TO hashserv_portal;
-GRANT INSERT ON hs_audit TO hashserv_portal;
+GRANT INSERT, SELECT (subject) ON hs_audit TO hashserv_portal;
+GRANT SELECT, INSERT, UPDATE ON hs_lifecycle, hs_audit_rollup TO hashserv_portal;
+GRANT DELETE ON hs_write_tokens, hs_devices TO hashserv_portal;
 GRANT USAGE ON SEQUENCE hs_grants_id_seq, hs_devices_id_seq, hs_audit_id_seq TO hashserv_portal;

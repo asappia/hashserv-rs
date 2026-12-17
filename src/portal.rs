@@ -48,27 +48,111 @@ struct Portal {
     key: Vec<u8>,
     age: i64,
     ttl: i64,
+    lifecycle: Lifecycle,
     admins: HashSet<String>,
     stats: tokio::sync::Mutex<Option<(std::time::Instant, Value)>>,
     challenges: Mutex<Logins>,
-    trusted_proxies: HashSet<IpAddr>,
+    trusted_proxies: crate::proxy::Proxies,
     private_stats: bool,
     sessions: Mutex<HashMap<String, Session>>,
 }
 fn now() -> i64 {
     Utc::now().timestamp()
 }
-async fn audit(tx: &mut Tx<'_>, subject: &str, action: &str, name: &str) -> Result<()> {
-    sqlx::query("INSERT INTO hs_audit(subject,action,username,at_time) VALUES($1,$2,$3,$4)")
-        .bind(subject)
-        .bind(action)
-        .bind(name)
-        .bind(now())
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
+struct Lifecycle {
+    changes: i64,
+    devices: i64,
+    audit_rows: i64,
 }
+
+impl Lifecycle {
+    fn load() -> Result<Self> {
+        fn limit(name: &str, default: i64) -> Result<i64> {
+            let n = match std::env::var(name) {
+                Ok(v) => v.parse::<i64>()?,
+                Err(std::env::VarError::NotPresent) => default,
+                Err(e) => return Err(e.into()),
+            };
+            ensure!(n > 0, "invalid lifecycle limit");
+            Ok(n)
+        }
+        Ok(Self {
+            changes: limit("HS_TOKEN_CHANGES_PER_MINUTE", 30)?,
+            devices: limit("HS_DEVICE_ROWS", 128)?,
+            audit_rows: limit("HS_AUDIT_ROWS", 4096)?,
+        })
+    }
+
+    // Callers hold the subject's grant lock, including across portal replicas.
+    // Charge revocations too, but never prevent a user from disabling access.
+    async fn charge(&self, tx: &mut Tx<'_>, subject: &str, issue: bool) -> Result<()> {
+        let at = now();
+        let used: i64 = sqlx::query_scalar(
+            "INSERT INTO hs_lifecycle(subject,since,changes) VALUES($1,$2,1)
+             ON CONFLICT(subject) DO UPDATE SET
+             changes=CASE WHEN hs_lifecycle.since<=$3 THEN 1 ELSE hs_lifecycle.changes+1 END,
+             since=CASE WHEN hs_lifecycle.since<=$3 THEN excluded.since ELSE hs_lifecycle.since END
+             RETURNING changes",
+        )
+        .bind(subject)
+        .bind(at)
+        .bind(at - 60)
+        .fetch_one(&mut **tx)
+        .await?;
+        ensure!(!issue || used <= self.changes, "token change limit");
+        Ok(())
+    }
+
+    async fn make_room(&self, tx: &mut Tx<'_>, subject: &str) -> Result<()> {
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM hs_devices WHERE subject=$1")
+            .bind(subject)
+            .fetch_one(&mut **tx)
+            .await?;
+        if total < self.devices {
+            return Ok(());
+        }
+        // Reclaim only the oldest inactive slot. Never resurrect an old name.
+        let retired:Option<String>=sqlx::query_scalar(
+            "SELECT username FROM hs_devices WHERE subject=$1 AND (revoked=1 OR expires<=$2) ORDER BY id LIMIT 1")
+            .bind(subject).bind(now()).fetch_optional(&mut **tx).await?;
+        let name = retired.context("no free credential slot")?;
+        sqlx::query("DELETE FROM hs_write_tokens WHERE username=$1")
+            .bind(&name)
+            .execute(&mut **tx)
+            .await?;
+        let removed=sqlx::query("DELETE FROM hs_devices WHERE username=$1 AND subject=$2 AND (revoked=1 OR expires<=$3)")
+            .bind(&name).bind(subject).bind(now()).execute(&mut **tx).await?;
+        ensure!(removed.rows_affected() == 1, "device changed");
+        Ok(())
+    }
+}
+
 impl Portal {
+    // Preserve existing audit evidence and keep the portal role append-only
+    // on hs_audit. Count overflow by a fixed set of actions until archival.
+    async fn audit(&self, tx: &mut Tx<'_>, subject: &str, action: &str, name: &str) -> Result<()> {
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(subject) FROM hs_audit WHERE subject=$1")
+            .bind(subject)
+            .fetch_one(&mut **tx)
+            .await?;
+        if n >= self.lifecycle.audit_rows {
+            sqlx::query("INSERT INTO hs_audit_rollup(subject,action,events,last_at) VALUES($1,$2,1,$3)
+                ON CONFLICT(subject,action) DO UPDATE SET events=hs_audit_rollup.events+1,last_at=excluded.last_at")
+                .bind(subject).bind(action).bind(now()).execute(&mut **tx).await?;
+        } else {
+            sqlx::query(
+                "INSERT INTO hs_audit(subject,action,username,at_time) VALUES($1,$2,$3,$4)",
+            )
+            .bind(subject)
+            .bind(action)
+            .bind(name)
+            .bind(now())
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(())
+    }
+
     /// A late grant can never override a denial committed during the access check.
     async fn check(&self, subject: &str, login: bool) -> Result<i64> {
         let before = now();
@@ -90,7 +174,7 @@ impl Portal {
                 .bind(subject)
                 .execute(&mut *tx)
                 .await?;
-            audit(&mut tx, subject, "deny", "").await?;
+            self.audit(&mut tx, subject, "deny", "").await?;
             tx.commit().await?;
             anyhow::bail!("directory denial")
         }
@@ -103,7 +187,7 @@ impl Portal {
         };
         ensure!(rows.rows_affected() == 1, "concurrent grant change");
         if login {
-            audit(&mut tx, subject, "login", "").await?;
+            self.audit(&mut tx, subject, "login", "").await?;
         }
         tx.commit().await?;
         Ok(epoch.max(1))
@@ -197,6 +281,7 @@ impl Portal {
         let lock=sqlx::query("UPDATE hs_grants SET checked=checked WHERE subject=$1 AND epoch=$2 AND active=1 AND checked>=$3")
             .bind(&s.subject).bind(s.epoch).bind(now()-self.age).execute(&mut *tx).await?;
         ensure!(lock.rows_affected() == 1, "invalid session");
+        self.lifecycle.charge(&mut tx, &s.subject, issue).await?;
         let name = d.username.as_deref().unwrap_or("");
         let mut result = json!({"ok":true});
         match d.action.as_str() {
@@ -209,13 +294,13 @@ impl Portal {
                     .bind(&s.subject)
                     .execute(&mut *tx)
                     .await?;
-                audit(&mut tx, &s.subject, "revoke-all", "").await?;
+                self.audit(&mut tx, &s.subject, "revoke-all", "").await?;
             }
             "revoke" => {
                 let n=sqlx::query("UPDATE hs_devices SET revoked=1 WHERE subject=$1 AND username=$2 AND revoked=0")
                     .bind(&s.subject).bind(name).execute(&mut *tx).await?.rows_affected();
                 ensure!(n == 1, "unknown device");
-                audit(&mut tx, &s.subject, "revoke", name).await?;
+                self.audit(&mut tx, &s.subject, "revoke", name).await?;
             }
             "create" | "rotate" => {
                 let username = if d.action == "create" {
@@ -243,6 +328,7 @@ impl Portal {
                     let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM hs_devices WHERE subject=$1 AND revoked=0 AND expires>$2")
                         .bind(&s.subject).bind(now()).fetch_one(&mut *tx).await?;
                     ensure!(count < 10, "device quota exceeded");
+                    self.lifecycle.make_room(&mut tx, &s.subject).await?;
                     sqlx::query("INSERT INTO hs_devices(username,subject,label,verifier,expires) VALUES($1,$2,$3,$4,$5)")
                         .bind(&username).bind(&s.subject).bind(label).bind(&stamp).bind(expires).execute(&mut *tx).await?;
                     if scope == "write" {
@@ -256,10 +342,12 @@ impl Portal {
                         .await?
                         .rows_affected();
                         ensure!(n == 1, "publisher role required");
-                        audit(&mut tx, &s.subject, "issue-write", &username).await?;
+                        self.audit(&mut tx, &s.subject, "issue-write", &username)
+                            .await?;
                     }
                 }
-                audit(&mut tx, &s.subject, &d.action, &username).await?;
+                self.audit(&mut tx, &s.subject, &d.action, &username)
+                    .await?;
                 result = json!({"username":username,"token":secret,"expires":expires,"endpoint":self.endpoint});
             }
             _ => anyhow::bail!("invalid action"),
@@ -355,7 +443,7 @@ impl Portal {
             .await?;
             "remove-publisher"
         };
-        audit(&mut tx, &s.subject, action, &target).await?;
+        self.audit(&mut tx, &s.subject, action, &target).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -470,14 +558,10 @@ async fn login(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     h: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    let mut peer = addr.ip().to_canonical();
-    if p.trusted_proxies.contains(&peer) {
-        peer = h
-            .get("x-real-ip")
-            .and_then(|x| x.to_str().ok())
-            .and_then(|x| x.parse().ok())
-            .ok_or(StatusCode::BAD_REQUEST)?;
-    }
+    let peer = p
+        .trusted_proxies
+        .client(addr.ip(), &h)
+        .ok_or(StatusCode::BAD_REQUEST)?;
     let mut logins = p.challenges.lock().unwrap();
     if !logins.admit(crate::limits::source(peer), now()) {
         return Err(StatusCode::TOO_MANY_REQUESTS);
@@ -507,16 +591,15 @@ async fn callback(
 ) -> Result<Response, StatusCode> {
     let deny = StatusCode::FORBIDDEN;
     let key = cookie(&h, "__Host-hs-login").ok_or(deny)?;
-    let (_, c) = p
-        .challenges
-        .lock()
-        .unwrap()
-        .pending
-        .remove(key)
-        .ok_or(deny)?;
-    if c.expires <= now() || !eq(&c.state, &q.state) {
-        return Err(deny);
-    }
+    let c = {
+        let mut logins = p.challenges.lock().unwrap();
+        let (_, c) = logins.pending.get(key).ok_or(deny)?;
+        if c.expires <= now() || !eq(&c.state, &q.state) {
+            return Err(deny);
+        }
+        // Compare and consume under one lock, before exchanging the code.
+        logins.pending.remove(key).ok_or(deny)?.1
+    };
     let subject = p.id.exchange(&c, &q.code).await.map_err(|_| deny)?;
     let epoch = p.check(&subject, true).await.map_err(|_| deny)?;
     let id = random();
@@ -632,7 +715,13 @@ fn sync_period(value: Option<&str>, age: i64) -> Result<Duration> {
 }
 
 /// Start the portal HTTP service and periodically reconcile access grants.
-pub async fn serve(db: Db, addr: &str, age: i64, private_stats: bool) -> Result<()> {
+pub async fn serve(
+    db: Db,
+    addr: &str,
+    age: i64,
+    private_stats: bool,
+    trusted_proxies: crate::proxy::Proxies,
+) -> Result<()> {
     let endpoint = setting("HS_BITBAKE_ENDPOINT")?;
     validate_endpoint(&endpoint)?;
     let ttl = token_ttl_seconds(
@@ -647,16 +736,14 @@ pub async fn serve(db: Db, addr: &str, age: i64, private_stats: bool) -> Result<
         key: crate::device_key()?,
         age,
         ttl,
+        lifecycle: Lifecycle::load()?,
         admins: serde_json::from_str(
             &std::env::var("HS_ADMIN_SUBJECTS").unwrap_or_else(|_| "[]".into()),
         )
         .context("HS_ADMIN_SUBJECTS must be a JSON array of OIDC subjects")?,
         stats: tokio::sync::Mutex::default(),
         private_stats,
-        trusted_proxies: serde_json::from_str(
-            &std::env::var("HS_TRUSTED_PROXY_IPS").unwrap_or_else(|_| "[]".into()),
-        )
-        .context("invalid trusted proxy IP list")?,
+        trusted_proxies,
         challenges: Mutex::default(),
         sessions: Mutex::default(),
     });
@@ -689,9 +776,6 @@ fn routes(p: Shared) -> Router {
         .route("/api/devices",get(list).post(change)).route("/logout",post(logout))
         .route("/api/admin/users",get(users).post(set_role))
         .route("/api/stats",get(stats))
-        .route("/ready",get(|State(p):State<Shared>|async move{
-            if sqlx::query("SELECT 1 FROM hs_grants LIMIT 1").execute(&p.db.pool).await.is_ok(){StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE}
-        }))
         .layer(DefaultBodyLimit::max(4096))
         .layer(axum::middleware::map_response(|mut r:Response|async move{
             for (k,v) in [("cache-control","no-store"),("referrer-policy","no-referrer"),("x-content-type-options","nosniff"),

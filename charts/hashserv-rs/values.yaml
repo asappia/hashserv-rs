@@ -41,6 +41,11 @@ reader:
 # Per-process traffic limits and database-wide writer policy.
 limits:
   maxConnections: 512
+  connectionsPerAccount: 128
+  sessionSeconds: 86400
+  tokenChangesPerMinute: 30
+  deviceRows: 128
+  auditRows: 4096
   pendingPerIp: 16
   loginSeconds: 15
   inflightBytes: 50331648
@@ -51,7 +56,7 @@ limits:
   totalRows: 5000000
   privateStats: false
 portal:
-  # Exact proxy addresses allowed to overwrite X-Real-IP on login.
+  # Legacy portal-only addresses when ingress is disabled.
   trustedProxyIPs: []
   enabled: false
   existingSecret: hashserv-identity
@@ -72,6 +77,14 @@ portal:
 ingress:
   enabled: false
   className: ""
+  # IPs or dedicated CIDRs of HTTP proxies, required when enabled.
+  trustedProxies: []
+  clientHeader: x-forwarded-for
+  # For in-cluster proxies, constrain the network policy by namespace and labels.
+  controllerNamespace: ""
+  controllerLabels: {}
+  # Optional isolated HTTP liveness endpoint for external gateway probes.
+  gatewayProbe: false
   annotations: {}
   # Expose exactly one selected endpoint. The portal host is separate.
   server: reader

@@ -1,4 +1,5 @@
 {{- $p := .Values.portal -}}
+{{- $ing := .Values.ingress -}}
 {{- $pg := .Values.postgresql -}}
 {{- $ca := and (eq $pg.mode "external") $pg.external.caSecret -}}
 {{- $servers := include "hs.servers" . | fromYaml -}}
@@ -28,6 +29,7 @@
 {{- range $id, $config := $servers }}
 {{- $portal := eq $id "portal" }}
 {{- $reader := eq $config.mode "readOnly" }}
+{{- $exposed := and $ing.enabled (or $portal (eq $ing.server $id)) }}
 {{- $writer := eq $config.mode "readWrite" }}
 {{- $role := ternary "portal" (ternary "reader" "writer" $reader) $portal }}
 {{- $auth := default "native" $config.auth }}
@@ -49,11 +51,38 @@ spec:
     - name: http
       port: {{ ternary 8080 8686 $portal }}
       targetPort: http
-    {{- if not $portal }}
-    - name: metrics
-      port: 9090
-      targetPort: metrics
-    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ $.Release.Name }}
+      app.kubernetes.io/component: {{ $id | quote }}
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - {protocol: TCP, port: {{ ternary 8080 8686 $portal }}}
+        {{- if and $exposed $ing.gatewayProbe }}
+        - {protocol: TCP, port: 9091}
+        {{- end }}
+      {{- if $exposed }}
+      from:
+        {{- if $ing.controllerNamespace }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $ing.controllerNamespace | quote }}
+          podSelector:
+            matchLabels: {{ required "provide ingress.controllerLabels" $ing.controllerLabels | toYaml | nindent 14 }}
+        {{- else }}
+        {{- range $entry := $ing.trustedProxies }}
+        - ipBlock:
+            cidr: {{ ternary $entry (printf "%s/%s" $entry (ternary "128" "32" (contains ":" $entry))) (contains "/" $entry) | quote }}
+        {{- end }}
+        {{- end }}
+      {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -135,11 +164,14 @@ spec:
           {{- end }}
           args:
             - --no-migrate
+            - --metrics-bind=127.0.0.1:9090
+            {{- if and $exposed $ing.gatewayProbe }}
+            - --live-bind=0.0.0.0:9091
+            {{- end }}
             {{- if $portal }}
             - --portal-bind=0.0.0.0:8080
             {{- else }}
             - --bind=ws://0.0.0.0:8686
-            - --metrics-bind=0.0.0.0:9090
             - --anon-perms=@none
             {{- if $reader }}
             - --read-only
@@ -153,7 +185,7 @@ spec:
           env:
             {{- include "hs.database" (dict "root" $ "role" $role) | nindent 12 }}
             {{- $l := $.Values.limits }}
-            {{- $settings := dict "MAX_CONNECTIONS" $l.maxConnections "PENDING_PER_IP" $l.pendingPerIp "LOGIN_SECONDS" $l.loginSeconds "INFLIGHT_BYTES" $l.inflightBytes "REPORT_BYTES" $l.reportBytes "WRITER_BYTES" $l.writerBytes "WRITER_ROWS" $l.writerRows "TOTAL_BYTES" $l.totalBytes "TOTAL_ROWS" $l.totalRows }}
+            {{- $settings := dict "CONNECTIONS_PER_ACCOUNT" $l.connectionsPerAccount "SESSION_SECONDS" $l.sessionSeconds "TOKEN_CHANGES_PER_MINUTE" $l.tokenChangesPerMinute "DEVICE_ROWS" $l.deviceRows "AUDIT_ROWS" $l.auditRows "MAX_CONNECTIONS" $l.maxConnections "PENDING_PER_IP" $l.pendingPerIp "LOGIN_SECONDS" $l.loginSeconds "INFLIGHT_BYTES" $l.inflightBytes "REPORT_BYTES" $l.reportBytes "WRITER_BYTES" $l.writerBytes "WRITER_ROWS" $l.writerRows "TOTAL_BYTES" $l.totalBytes "TOTAL_ROWS" $l.totalRows }}
             {{- range $key, $value := $settings }}
             {{- if or (le (int64 $value) 0) (ne (float64 (int64 $value)) (float64 $value)) }}{{ fail (printf "%s must be a positive integer" $key) }}{{ end }}
             - name: HS_{{ $key }}
@@ -161,7 +193,12 @@ spec:
             {{- end }}
             - name: HS_PRIVATE_STATS
               value: {{ $l.privateStats | quote }}
-            {{- if $portal }}
+            {{- if $exposed }}
+            - name: HS_TRUSTED_PROXY_IPS
+              value: {{ $ing.trustedProxies | toJson | quote }}
+            - name: HS_PROXY_HEADER
+              value: {{ $ing.clientHeader | quote }}
+            {{- else if $portal }}
             {{- if not (kindIs "slice" $p.trustedProxyIPs) }}{{ fail "portal.trustedProxyIPs must be a list of IP addresses" }}{{ end }}
             - name: HS_TRUSTED_PROXY_IPS
               value: {{ $p.trustedProxyIPs | toJson | quote }}
@@ -209,19 +246,19 @@ spec:
           ports:
             - name: http
               containerPort: {{ ternary 8080 8686 $portal }}
-            {{- if not $portal }}
-            - name: metrics
-              containerPort: 9090
+            {{- if and $exposed $ing.gatewayProbe }}
+            - name: gateway-probe
+              containerPort: 9091
             {{- end }}
           readinessProbe:
-            httpGet:
-              port: {{ ternary "http" "metrics" $portal }}
-              path: /ready
+            exec:
+              command: ["/usr/local/bin/hashserv-rs", "--probe", "ready"]
+            timeoutSeconds: 3
             periodSeconds: 4
           livenessProbe:
-            httpGet:
-              port: {{ ternary "http" "metrics" $portal }}
-              path: {{ ternary "/" "/live" $portal }}
+            exec:
+              command: ["/usr/local/bin/hashserv-rs", "--probe", "live"]
+            timeoutSeconds: 3
             periodSeconds: 10
 {{- end }}
 
