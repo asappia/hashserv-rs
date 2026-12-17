@@ -122,7 +122,10 @@ async fn rotation_replaces_only_the_secret_and_revoke_all_ends_the_session() -> 
         (&bob, rotate.clone()),
         (&bob, revoke.clone()),
         (&no_csrf, rotate.clone()),
-        (&alice, json!({"action":"rotate","username":name,"scope":"write"})),
+        (
+            &alice,
+            json!({"action":"rotate","username":name,"scope":"write"}),
+        ),
     ] {
         let response = request(&p, user, DEVICES, body).await?;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
@@ -133,13 +136,20 @@ async fn rotation_replaces_only_the_secret_and_revoke_all_ends_the_session() -> 
     let stamp: String = sqlx::query_scalar("SELECT verifier FROM hs_devices")
         .fetch_one(&p.db.pool)
         .await?;
-    let expected = verifier(&p.key, name.as_str().unwrap(), second["token"].as_str().unwrap());
+    let expected = verifier(
+        &p.key,
+        name.as_str().unwrap(),
+        second["token"].as_str().unwrap(),
+    );
     assert_eq!(stamp, expected);
     let view = api(&p, &alice, DEVICES, Value::Null).await?;
     assert_eq!(view["devices"][0]["label"], "laptop");
     assert_eq!(view["devices"][0]["scope"], "read");
     assert!(!view.to_string().contains(second["token"].as_str().unwrap()));
-    assert_eq!(api(&p, &bob, DEVICES, Value::Null).await?["devices"], json!([]));
+    assert_eq!(
+        api(&p, &bob, DEVICES, Value::Null).await?["devices"],
+        json!([])
+    );
     api(&p, &alice, DEVICES, revoke).await?;
     let denied = request(&p, &alice, DEVICES, rotate).await?;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
@@ -165,7 +175,11 @@ async fn only_admins_grant_publishing_and_demotion_revokes_only_write_tokens() -
     assert_eq!(target["role"], "reader");
     let promote = json!({"id":target["id"],"role":"publisher"});
     let write = json!({"action":"create","label":"ci","scope":"write"});
-    for (path, body) in [(USERS, Value::Null), (USERS, promote.clone()), (DEVICES, write.clone())] {
+    for (path, body) in [
+        (USERS, Value::Null),
+        (USERS, promote.clone()),
+        (DEVICES, write.clone()),
+    ] {
         let denied = request(&p, &dev, path, body).await?;
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     }
@@ -187,7 +201,18 @@ async fn only_admins_grant_publishing_and_demotion_revokes_only_write_tokens() -
     let events: Vec<String> = sqlx::query_scalar("SELECT action FROM hs_audit ORDER BY id")
         .fetch_all(&p.db.pool)
         .await?;
-    assert_eq!(events, ["login","login","create","grant-publisher","issue-write","create","remove-publisher"]);
+    assert_eq!(
+        events,
+        [
+            "login",
+            "login",
+            "create",
+            "grant-publisher",
+            "issue-write",
+            "create",
+            "remove-publisher"
+        ]
+    );
     Ok(())
 }
 
@@ -212,5 +237,120 @@ async fn directory_denial_invalidates_devices_roles_and_session_epochs() -> Resu
     let view = api(&p, &fresh, DEVICES, Value::Null).await?;
     assert_eq!(view["role"], "reader");
     assert_eq!(view["devices"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn login_consumes_state_once_and_logout_needs_the_session_csrf_token() -> Result<()> {
+    let (mut p, _) = portal().await?;
+    let sign = signer(&mut Arc::get_mut(&mut p).unwrap().id).await?;
+    let old = session(&p, "old").await?;
+    let login = request(&p, &old, "/login", Value::Null).await?;
+    assert_eq!(login.status(), StatusCode::SEE_OTHER);
+    let pending = login.headers()["set-cookie"].to_str()?.split(';').next().unwrap();
+    let mut h = old.clone();
+    h.insert("cookie", format!("{pending}; __Host-hs=old").parse()?);
+    let state = {
+        let challenges = p.challenges.lock().unwrap();
+        let c = &challenges[cookie(&h, "__Host-hs-login").unwrap()];
+        sign(claims(c))?;
+        c.state.clone()
+    };
+    let callback = format!("/callback?code=example&state={state}");
+    let success = request(&p, &h, &callback, Value::Null).await?;
+    assert_eq!(success.status(), StatusCode::SEE_OTHER);
+    assert_eq!(success.headers()["location"], "/");
+    assert!(p.session(&old, false).await.is_err());
+    let replay = request(&p, &h, &callback, Value::Null).await?;
+    assert_eq!(replay.status(), StatusCode::FORBIDDEN);
+    let cookie = success.headers()["set-cookie"].to_str()?.split(';').next().unwrap();
+    h.insert("cookie", cookie.parse()?);
+    let state = api(&p, &h, DEVICES, Value::Null).await?;
+    assert_eq!(state["admin"], false);
+    let rejected = request(&p, &h, "/logout", json!({})).await?;
+    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+    h.insert("x-csrf-token", state["csrf"].as_str().unwrap().parse()?);
+    let logout = request(&p, &h, "/logout", json!({})).await?;
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    assert!(logout.headers()["set-cookie"].to_str()?.contains("Max-Age=0"));
+    let denied = request(&p, &h, DEVICES, Value::Null).await?;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stats_count_distinct_hashes_and_share_a_snapshot_across_users() -> Result<()> {
+    let (p, _) = portal().await?;
+    let h = session(&p, "developer").await?;
+    let other = session(&p, "second").await?;
+    let path = "/api/stats";
+    let denied = request(&p, &HeaderMap::new(), path, Value::Null).await?;
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    for t in ["a", "b"] {
+        let data = json!({"method":"m","taskhash":t,"outhash":t,"unihash":"a".repeat(64)});
+        p.db.record(&data, None, None, false).await?;
+    }
+    let first = api(&p, &h, path, Value::Null).await?;
+    assert_eq!(first["mappings"], 2);
+    assert_eq!(first["outputs"], 2);
+    assert_eq!(first["unihashes"], 1);
+    assert_eq!(first["methods"], 1);
+    let data = json!({"method":"other","taskhash":"a","unihash":"b".repeat(64)});
+    p.db.record(&data, None, None, false).await?;
+    assert_eq!(api(&p, &other, path, Value::Null).await?, first);
+    let expired = std::time::Instant::now() - Duration::from_secs(61);
+    *p.stats.lock().await = Some((expired, first));
+    let fresh = api(&p, &h, path, Value::Null).await?;
+    assert_eq!(fresh["mappings"], 3);
+    assert_eq!(fresh["unihashes"], 2);
+    assert_eq!(fresh["outputs"], 2);
+    assert_eq!(fresh["methods"], 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn portal_serves_static_assets_with_security_headers_and_checks_readiness() -> Result<()> {
+    let (p, _) = portal().await?;
+    let h = HeaderMap::new();
+    for path in ["/", "/app.js", "/main.css", "/ready"] {
+        let r = request(&p, &h, path, Value::Null).await?;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(r.headers()["referrer-policy"], "no-referrer");
+        let csp = r.headers()["content-security-policy"].to_str()?;
+        assert!(csp.contains("frame-ancestors 'none'"));
+    }
+    let large = request(&p, &h, DEVICES, json!({"label":"a".repeat(4096)})).await?;
+    assert_eq!(large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    p.db.pool.close().await;
+    let down = request(&p, &h, "/ready", Value::Null).await?;
+    assert_eq!(down.status(), StatusCode::SERVICE_UNAVAILABLE);
+    Ok(())
+}
+
+#[tokio::test]
+async fn user_pages_have_no_overlap_or_foreign_identities() -> Result<()> {
+    let (p, _) = portal().await?;
+    let mut tx = p.db.pool.begin().await?;
+    for i in 0..52 {
+        let mut id = subject(&format!("member-{i}"));
+        if i == 0 {
+            id = id.replace("test-client", "other");
+        }
+        sqlx::query("INSERT INTO hs_grants(subject,checked) VALUES($1,$2)")
+            .bind(id)
+            .bind(now())
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    let first = p.users(0).await?;
+    assert_eq!(first["users"].as_array().unwrap().len(), 49);
+    assert_eq!(first["users"][0]["subject"], "member-1");
+    assert_eq!(first["users"][48]["subject"], "member-49");
+    let second = p.users(first["next"].as_i64().unwrap()).await?;
+    assert_eq!(second["users"].as_array().unwrap().len(), 2);
+    assert_eq!(second["users"][0]["subject"], "member-50");
+    assert!(second["next"].is_null());
     Ok(())
 }

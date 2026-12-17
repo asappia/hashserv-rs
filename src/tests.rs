@@ -86,3 +86,77 @@ pub(crate) async fn operator(app: &App) -> Result<auth::User> {
     op.authenticate(app, &login).await?;
     Ok(op)
 }
+
+#[tokio::test]
+async fn connection_limit_releases_the_slot_after_a_protocol_error() -> Result<()> {
+    let server = app(&["--max-connections", "1", "--log", "debug"]).await?;
+    let (io, peer) = tokio::io::duplex(4096);
+    spawn(server.clone(), io, false, None);
+    let mut client = Wire::accept(peer, false).await?;
+    let exchange = async {
+        assert_eq!(server.slots.available_permits(), 0);
+        let (other, socket) = tokio::io::duplex(128);
+        spawn(server.clone(), other, false, None);
+        assert!(Wire::accept(socket, false).await?.recv().await.is_err());
+        client.send("OEHASHEQUIV 1.1").await?;
+        client.send("").await?;
+        client.write(&json!({"ping":null})).await?;
+        assert_eq!(client.read().await?, json!({"alive":true}));
+        client.write(&json!({"unknown":null})).await?;
+        assert!(client.recv().await.is_err());
+        let _permit = server.slots.acquire().await?;
+        assert_eq!(server.requests.load(Ordering::Relaxed), 1);
+        Ok::<(), anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(5), exchange).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn readiness_depends_on_storage_but_liveness_does_not() -> Result<()> {
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let server = app(&[]).await?;
+    let router = metrics_routes(server.clone());
+    let get = |path: &str| router.clone().oneshot(Request::get(path).body(Body::empty()).unwrap());
+    assert_eq!(get("/ready").await?.status(), StatusCode::OK);
+    let _slot = server.slots.acquire().await?;
+    server.requests.store(25, Ordering::Relaxed);
+    server.errors.store(2, Ordering::Relaxed);
+    let r = get("/metrics").await?;
+    let body = to_bytes(r.into_body(), 4096).await?;
+    let text = std::str::from_utf8(&body)?;
+    for line in [
+        "hashserv_requests_total 25",
+        "hashserv_errors_total 2",
+        "hashserv_connections 1",
+        "hashserv_backfill_pending 0",
+    ] {
+        assert!(text.lines().any(|s| s == line));
+    }
+    server.db.pool.close().await;
+    assert_eq!(get("/ready").await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(get("/live").await?.status(), StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn incompatible_tls_and_listener_settings_never_start_serving() -> Result<()> {
+    for (addr, args, expected) in [
+        ("wss://127.0.0.1:0", vec![], "missing certificate"),
+        ("ws://127.0.0.1:0", vec!["--tls-cert", "/dev/null"], "TLS needs wss://"),
+        ("wss://127.0.0.1:0", vec!["--tls-cert", "/dev/null", "--tls-key", "/dev/null"], "invalid TLS key"),
+    ] {
+        let base = [
+            "server", "--database", ":memory:", "--bind", addr,
+            "--metrics-bind", "127.0.0.1:0",
+        ];
+        let opt = Options::try_parse_from(base.into_iter().chain(args))?;
+        let err = timeout(Duration::from_secs(5), run(opt)).await?.unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+    Ok(())
+}

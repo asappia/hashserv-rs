@@ -61,3 +61,22 @@ async fn incomplete_chunks_and_overlong_lines_are_rejected() {
     let line = format!("{}\n", "a".repeat(65537));
     assert!(input(line.as_bytes()).await.recv().await.is_err());
 }
+
+#[tokio::test]
+async fn websocket_skips_control_frames_and_rejects_binary_payloads() -> Result<()> {
+    let (a, b) = duplex(65536);
+    let server = Wire::accept(a, true);
+    let client = tokio_tungstenite::client_async("ws://localhost/", b);
+    let (server, client) = tokio::join!(server, client);
+    let mut server = server?;
+    let (mut client, _) = client?;
+    client.send(Message::Ping(vec![1].into())).await?;
+    client.send(Message::Text("query".into())).await?;
+    assert_eq!(server.recv().await?, "query");
+    server.send("result").await?;
+    assert_eq!(client.next().await.unwrap()?, Message::Pong(vec![1].into()));
+    assert_eq!(client.next().await.unwrap()?, Message::Text("result".into()));
+    client.send(Message::Binary(vec![2].into())).await?;
+    assert!(server.recv().await.is_err());
+    Ok(())
+}
