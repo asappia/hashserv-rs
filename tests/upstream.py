@@ -8,6 +8,7 @@ import time
 import subprocess
 import tempfile
 import threading
+import traceback
 from types import SimpleNamespace
 import unittest
 
@@ -48,6 +49,11 @@ def start(self, dbpath=None, upstream=None, read_only=False, prefunc=None,
     self.addCleanup(os.chdir, os.getcwd())
     self.server_index += 1
     addr = addr or self.get_server_addr(self.server_index)
+    if isinstance(self, suite.TestHashEquivalenceUnixServer):
+        # Each client temporarily enters the socket directory, connects by
+        # basename and restores cwd. Give all 100 threads the same initial cwd
+        # so one thread's restore cannot invalidate another thread's connect.
+        os.chdir(os.path.dirname(addr.removeprefix("unix://")))
     dbpath = dbpath or self.make_dbpath()
     args = [BINARY, "-d", dbpath, "-b", addr, "--anon-perms", ",".join(anon_perms) or "@none"]
     if upstream:
@@ -95,7 +101,8 @@ if __name__ == "__main__":
     # unittest does not propagate exceptions raised by stress workers.
     worker_errors = []
     def worker_failure(args):
-        worker_errors.append(args.exc_type.__name__)
+        worker_errors.append("".join(traceback.format_exception(
+            args.exc_type, args.exc_value, args.exc_traceback)))
         threading.__excepthook__(args)
 
     threading.excepthook = worker_failure
@@ -105,5 +112,5 @@ if __name__ == "__main__":
         result = unittest.TextTestRunner(verbosity=2, buffer=True).run(tests)
         os.chdir(original)
     if worker_errors:
-        raise RuntimeError(f"Uncaught worker errors: {worker_errors}")
+        raise RuntimeError("Uncaught worker errors\n" + "\n".join(worker_errors))
     raise SystemExit(0 if result.wasSuccessful() and not result.skipped and result.testsRun >= 160 else 1)
