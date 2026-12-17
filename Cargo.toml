@@ -1,6 +1,6 @@
 [package]
 name = "hashserv-rs"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 authors = ["Alessandro Sappia"]
 documentation = "https://asappia.github.io/hashserv-rs/"

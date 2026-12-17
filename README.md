@@ -4,7 +4,7 @@
 
 [Documentation](https://asappia.github.io/hashserv-rs/) · [Illustrated token guide](https://asappia.github.io/hashserv-rs/tokens/) · [Server internals](https://asappia.github.io/hashserv-rs/api/hashserv_rs/) · [Library API](https://asappia.github.io/hashserv-rs/api/hashserv_model/)
 
-Rust hash equivalence server for BitBake. Version 1.0.0 targets the [26 RPCs](compat/Protocol_matrix.csv) of OEHASHEQUIV 1.1 in BitBake 2.20.0. Run one server or a set of independently scaled endpoints. Use native accounts alone or add an SSO portal that issues a scoped credential for each device.
+Rust hash equivalence server for BitBake. Version 1.0.1 targets the [26 RPCs](compat/Protocol_matrix.csv) of OEHASHEQUIV 1.1 in BitBake 2.20.0. Run one server or a set of independently scaled endpoints. Use native accounts alone or add an SSO portal that issues a scoped credential for each device.
 
 ```mermaid
 flowchart TD

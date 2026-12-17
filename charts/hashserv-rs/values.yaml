@@ -1,6 +1,6 @@
 image:
   repository: hashserv-rs
-  tag: "1.0.0"
+  tag: "1.0.1"
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 postgresql:

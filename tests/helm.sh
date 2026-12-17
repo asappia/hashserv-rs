@@ -22,7 +22,7 @@ if helm template bad "$chart" -f deploy/single-values.yaml --set ingress.enabled
 python3 tests/render.py
 if helm template bad "$chart" --set postgresql.mode=external >/dev/null 2>&1; then exit 1; fi
 helm package "$chart" -d target
-docker build --build-arg PROFILE=debug -t hashserv-rs:1.0.0 .
+docker build --build-arg PROFILE=debug -t hashserv-rs:1.0.1 .
 if ! command -v kind >/dev/null; then
   curl --fail --location --silent --show-error https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64 -o /tmp/kind
   chmod +x /tmp/kind
@@ -31,7 +31,7 @@ fi
 export KUBECONFIG="$(mktemp)"
 kind create cluster --name hs-ci --wait 120s
 trap 'kind delete cluster --name hs-ci; rm -f "$KUBECONFIG"' EXIT
-kind load docker-image hashserv-rs:1.0.0 --name hs-ci
+kind load docker-image hashserv-rs:1.0.1 --name hs-ci
 kubectl create secret generic hashserv-database \
   --from-literal=postgres-password="$(openssl rand -hex 24)" \
   --from-literal=writer-password="$(openssl rand -hex 24)" \

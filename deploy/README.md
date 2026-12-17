@@ -36,13 +36,13 @@ Build on Linux matching the target architecture and Ubuntu 24.04 runtime. Set IM
 
 ```sh
 cargo build --locked --release
-docker build -t "$IMAGE_REPO:1.0.0" .
-docker push "$IMAGE_REPO:1.0.0"
+docker build -t "$IMAGE_REPO:1.0.1" .
+docker push "$IMAGE_REPO:1.0.1"
 helm lint --strict charts/hashserv-rs
 helm package charts/hashserv-rs
 ```
 
-The chart expects your image. It does not assume that a public registry contains a release. For a development kind cluster use `kind load docker-image hashserv-rs:1.0.0` with a locally tagged image. Use a release build for production. Verify the target Kubernetes context before installing.
+The chart expects your image. It does not assume that a public registry contains a release. For a development kind cluster use `kind load docker-image hashserv-rs:1.0.1` with a locally tagged image. Use a release build for production. Verify the target Kubernetes context before installing.
 
 ## Secrets
 
