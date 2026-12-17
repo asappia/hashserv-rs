@@ -188,6 +188,11 @@ impl Identity {
         ))?)
     }
 
+    pub fn subject_id(&self, subject: &str) -> Option<String> {
+        let (issuer, client, sub, _) =
+            serde_json::from_str::<(String, String, String, String)>(subject).ok()?;
+        (issuer == self.issuer && client == self.client).then_some(sub)
+    }
     pub async fn entitled(&self, subject: &str) -> Result<bool> {
         let Ok((issuer, client, sub, id)) =
             serde_json::from_str::<(String, String, String, String)>(subject)

@@ -22,7 +22,7 @@ const O: &[&str] = &[
 #[derive(Clone)]
 pub struct Db {
     pub pool: AnyPool,
-    pg: bool,
+    pub(crate) pg: bool,
 }
 
 pub type Tx<'a> = Transaction<'a, Any>;
@@ -114,6 +114,8 @@ impl Db {
             sqlx::query(&format!("CREATE TABLE IF NOT EXISTS {table} (id {id}, {fields})")).execute(&mut *tx).await?;
         }
         for sql in [
+            "CREATE TABLE IF NOT EXISTS hs_publishers (subject TEXT PRIMARY KEY REFERENCES hs_grants(subject))",
+            "CREATE TABLE IF NOT EXISTS hs_write_tokens (username TEXT PRIMARY KEY REFERENCES hs_devices(username))",
             "CREATE INDEX IF NOT EXISTS unihash_lookup_v1 ON unihashes_v3(unihash)",
             "CREATE INDEX IF NOT EXISTS outhash_lookup_v3 ON outhashes_v2(method,outhash)",
             "CREATE INDEX IF NOT EXISTS hs_principal ON hs_devices(subject, revoked, expires)",
@@ -138,6 +140,19 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
         }
+        // The portal can read aggregate counts without access to build metadata.
+        let view = if self.pg {
+            "CREATE OR REPLACE VIEW"
+        } else {
+            "CREATE VIEW IF NOT EXISTS"
+        };
+        sqlx::query(&format!(
+            "{view} hs_hash_stats AS SELECT COUNT(*) AS mappings, COUNT(DISTINCT unihash) AS unihashes,
+             COUNT(DISTINCT method) AS methods, (SELECT COUNT(*) FROM outhashes_v2) AS outputs
+             FROM unihashes_v3"
+        ))
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -213,13 +228,17 @@ impl Db {
     pub async fn record(
         &self,
         d: &Value,
-        owner: Option<&str>,
+        actor: Option<(&crate::auth::User, i64)>,
         fallback: Option<&str>,
         cache: bool,
     ) -> Result<String> {
         let (m, t, proposed) = (field(d, "method")?, field(d, "taskhash")?, valid(d)?);
         let mut tx = self.pool.begin().await?;
         self.lock(&mut tx).await?;
+        if let Some((user, age)) = actor {
+            user.check_write(&mut tx, self.pg, age).await?;
+        }
+        let owner = actor.and_then(|(user, _)| user.name.as_deref());
         let mut winner = fallback.unwrap_or(proposed).to_owned();
         let mut insert = true;
         if let Some(o) = d["outhash"].as_str() {

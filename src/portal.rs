@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::Row;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -38,6 +38,8 @@ struct Portal {
     key: Vec<u8>,
     age: i64,
     ttl: i64,
+    admins: HashSet<String>,
+    stats: tokio::sync::Mutex<Option<(std::time::Instant, Value)>>,
     challenges: Mutex<HashMap<String, Challenge>>,
     sessions: Mutex<HashMap<String, Session>>,
 }
@@ -69,6 +71,10 @@ impl Portal {
             sqlx::query("INSERT INTO hs_grants(subject,checked,active) VALUES($1,$2,0) ON CONFLICT(subject) DO UPDATE SET epoch=hs_grants.epoch+1,active=0,checked=excluded.checked")
                 .bind(subject).bind(before).execute(&mut *tx).await?;
             sqlx::query("UPDATE hs_devices SET revoked=1 WHERE subject=$1 AND revoked=0")
+                .bind(subject)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM hs_publishers WHERE subject=$1")
                 .bind(subject)
                 .execute(&mut *tx)
                 .await?;
@@ -129,16 +135,46 @@ impl Portal {
         ensure!(grant.is_some(), "revoked session");
         Ok(session)
     }
+    fn admin(&self, s: &Session) -> bool {
+        self.id
+            .subject_id(&s.subject)
+            .is_some_and(|id| self.admins.contains(&id))
+    }
     async fn devices(&self, s: &Session) -> Result<Value> {
-        let rows=sqlx::query("SELECT username,label,expires FROM hs_devices WHERE subject=$1 AND revoked=0 AND expires>$2 ORDER BY id")
-            .bind(&s.subject).bind(now()).fetch_all(&self.db.pool).await?;
+        let publisher = sqlx::query("SELECT 1 FROM hs_publishers WHERE subject=$1")
+            .bind(&s.subject)
+            .fetch_optional(&self.db.pool)
+            .await?
+            .is_some();
+        let rows = sqlx::query(
+            "SELECT d.username,d.label,d.expires,
+             CASE WHEN w.username IS NULL THEN 'read' ELSE 'write' END AS scope
+             FROM hs_devices d LEFT JOIN hs_write_tokens w ON w.username=d.username
+             WHERE d.subject=$1 AND d.revoked=0 AND d.expires>$2 ORDER BY d.id",
+        )
+        .bind(&s.subject)
+        .bind(now())
+        .fetch_all(&self.db.pool)
+        .await?;
         let mut devices = vec![];
         for r in rows {
-            devices.push(json!({"username":r.try_get::<String,_>("username")?,"label":r.try_get::<String,_>("label")?,"expires":r.try_get::<i64,_>("expires")?}));
+            devices.push(json!({
+                "username":r.try_get::<String,_>("username")?,
+                "label":r.try_get::<String,_>("label")?,
+                "expires":r.try_get::<i64,_>("expires")?,
+                "scope":r.try_get::<String,_>("scope")?
+            }));
         }
-        Ok(json!({"devices":devices,"csrf":s.csrf,"endpoint":self.endpoint,"ttl":self.ttl}))
+        Ok(json!({
+            "devices":devices,"csrf":s.csrf,"endpoint":self.endpoint,"ttl":self.ttl,
+            "role":if publisher {"publisher"} else {"reader"},"admin":self.admin(s)
+        }))
     }
     async fn change(&self, s: &Session, d: Action) -> Result<Value> {
+        ensure!(
+            d.scope.is_none() || d.action == "create",
+            "only new tokens can select a scope"
+        );
         let issue = matches!(d.action.as_str(), "create" | "rotate");
         if issue {
             ensure!(
@@ -184,6 +220,8 @@ impl Portal {
                         .bind(&stamp).bind(expires).bind(&username).bind(&s.subject).bind(now()).execute(&mut *tx).await?.rows_affected();
                     ensure!(n == 1, "unknown device");
                 } else {
+                    let scope = d.scope.as_deref().unwrap_or("read");
+                    ensure!(matches!(scope, "read" | "write"), "invalid token scope");
                     let label = d.label.as_deref().unwrap_or("").trim();
                     ensure!(
                         !label.is_empty()
@@ -196,6 +234,19 @@ impl Portal {
                     ensure!(count < 10, "device quota exceeded");
                     sqlx::query("INSERT INTO hs_devices(username,subject,label,verifier,expires) VALUES($1,$2,$3,$4,$5)")
                         .bind(&username).bind(&s.subject).bind(label).bind(&stamp).bind(expires).execute(&mut *tx).await?;
+                    if scope == "write" {
+                        let n = sqlx::query(
+                            "INSERT INTO hs_write_tokens(username)
+                             SELECT $1 FROM hs_publishers WHERE subject=$2",
+                        )
+                        .bind(&username)
+                        .bind(&s.subject)
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected();
+                        ensure!(n == 1, "publisher role required");
+                        audit(&mut tx, &s.subject, "issue-write", &username).await?;
+                    }
                 }
                 audit(&mut tx, &s.subject, &d.action, &username).await?;
                 result = json!({"username":username,"token":secret,"expires":expires,"endpoint":self.endpoint});
@@ -205,6 +256,158 @@ impl Portal {
         tx.commit().await?;
         Ok(result)
     }
+}
+#[derive(Deserialize)]
+struct Page {
+    #[serde(default)]
+    after: i64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoleChange {
+    id: i64,
+    role: String,
+}
+impl Portal {
+    async fn users(&self, after: i64) -> Result<Value> {
+        let rows = sqlx::query(
+            "SELECT g.id,g.subject,
+             CASE WHEN p.subject IS NULL THEN 'reader' ELSE 'publisher' END AS role
+             FROM hs_grants g LEFT JOIN hs_publishers p ON p.subject=g.subject
+             WHERE g.active=1 AND g.id>$1 ORDER BY g.id LIMIT 51",
+        )
+        .bind(after)
+        .fetch_all(&self.db.pool)
+        .await?;
+        let mut users = vec![];
+        let mut cursor = None;
+        for (index, r) in rows.iter().take(50).enumerate() {
+            let id = r.try_get::<i64, _>("id")?;
+            if let Some(sub) = self.id.subject_id(&r.try_get::<String, _>("subject")?) {
+                users.push(json!({
+                    "id":id,"subject":sub,"admin":self.admins.contains(&sub),
+                    "role":r.try_get::<String,_>("role")?
+                }));
+            }
+            if rows.len() > 50 && index == 49 {
+                cursor = Some(id);
+                break;
+            }
+        }
+        Ok(json!({"users":users,"next":cursor}))
+    }
+    async fn set_role(&self, s: &Session, change: RoleChange) -> Result<()> {
+        ensure!(self.admin(s), "admin required");
+        ensure!(matches!(change.role.as_str(), "reader" | "publisher"));
+        ensure!(self.check(&s.subject, false).await? == s.epoch);
+        let mut tx = self.db.pool.begin().await?;
+        // Lock in a stable order even when two admins update each other.
+        let lock = if self.db.pg {
+            "SELECT id FROM hs_grants WHERE subject=$1 OR id=$2 ORDER BY id FOR UPDATE"
+        } else {
+            "UPDATE hs_grants SET checked=checked WHERE subject=$1 OR id=$2"
+        };
+        sqlx::query(lock)
+            .bind(&s.subject)
+            .bind(change.id)
+            .execute(&mut *tx)
+            .await?;
+        let target: String = sqlx::query_scalar(
+            "SELECT subject FROM hs_grants WHERE id=$1 AND active=1 AND EXISTS
+             (SELECT 1 FROM hs_grants WHERE subject=$2 AND epoch=$3 AND active=1 AND checked>=$4)",
+        )
+        .bind(change.id)
+        .bind(&s.subject)
+        .bind(s.epoch)
+        .bind(now() - self.age)
+        .fetch_one(&mut *tx)
+        .await?;
+        ensure!(self.id.subject_id(&target).is_some(), "unknown user");
+        let action = if change.role == "publisher" {
+            sqlx::query("INSERT INTO hs_publishers(subject) VALUES($1) ON CONFLICT DO NOTHING")
+                .bind(&target)
+                .execute(&mut *tx)
+                .await?;
+            "grant-publisher"
+        } else {
+            sqlx::query("DELETE FROM hs_publishers WHERE subject=$1")
+                .bind(&target)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "UPDATE hs_devices SET revoked=1 WHERE subject=$1 AND revoked=0
+                 AND username IN (SELECT username FROM hs_write_tokens)",
+            )
+            .bind(&target)
+            .execute(&mut *tx)
+            .await?;
+            "remove-publisher"
+        };
+        audit(&mut tx, &s.subject, action, &target).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    async fn hash_stats(&self) -> Result<Value> {
+        // One shared snapshot prevents repeated DISTINCT scans on large caches.
+        let mut cache = self.stats.lock().await;
+        if let Some((at, value)) = cache.as_ref() {
+            if at.elapsed() < Duration::from_secs(60) {
+                return Ok(value.clone());
+            }
+        }
+        let row = sqlx::query("SELECT mappings,unihashes,outputs,methods FROM hs_hash_stats")
+            .fetch_one(&self.db.pool)
+            .await?;
+        let value = json!({
+            "mappings":row.try_get::<i64,_>("mappings")?,
+            "unihashes":row.try_get::<i64,_>("unihashes")?,
+            "outputs":row.try_get::<i64,_>("outputs")?,
+            "methods":row.try_get::<i64,_>("methods")?,
+            "asOf":now()
+        });
+        *cache = Some((std::time::Instant::now(), value.clone()));
+        Ok(value)
+    }
+}
+async fn users(
+    State(p): State<Shared>,
+    h: HeaderMap,
+    Query(page): Query<Page>,
+) -> Result<Json<Value>, StatusCode> {
+    let s = p
+        .session(&h, false)
+        .await
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    if !p.admin(&s) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    p.users(page.after)
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+async fn set_role(
+    State(p): State<Shared>,
+    h: HeaderMap,
+    Json(change): Json<RoleChange>,
+) -> Result<Json<Value>, StatusCode> {
+    let s = p
+        .session(&h, true)
+        .await
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    p.set_role(&s, change)
+        .await
+        .map_err(|_| StatusCode::FORBIDDEN)?;
+    Ok(Json(json!({"ok":true})))
+}
+async fn stats(State(p): State<Shared>, h: HeaderMap) -> Result<Json<Value>, StatusCode> {
+    p.session(&h, false)
+        .await
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    p.hash_stats()
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 fn cookie<'a>(h: &'a HeaderMap, key: &str) -> Option<&'a str> {
     h.get("cookie")?
@@ -296,6 +499,7 @@ struct Action {
     action: String,
     username: Option<String>,
     label: Option<String>,
+    scope: Option<String>,
 }
 async fn change(
     State(p): State<Shared>,
@@ -369,6 +573,11 @@ pub async fn serve(db: Db, addr: &str, age: i64) -> Result<()> {
         key: crate::device_key()?,
         age,
         ttl,
+        admins: serde_json::from_str(
+            &std::env::var("HS_ADMIN_SUBJECTS").unwrap_or_else(|_| "[]".into()),
+        )
+        .context("HS_ADMIN_SUBJECTS must be a JSON array of OIDC subjects")?,
+        stats: tokio::sync::Mutex::default(),
         challenges: Mutex::default(),
         sessions: Mutex::default(),
     });
@@ -386,6 +595,8 @@ pub async fn serve(db: Db, addr: &str, age: i64) -> Result<()> {
         .route("/main.css",get(||async{([("content-type","text/css")],include_str!("../web/main.css"))}))
         .route("/login",get(login)).route("/callback",get(callback))
         .route("/api/devices",get(list).post(change)).route("/logout",post(logout))
+        .route("/api/admin/users",get(users).post(set_role))
+        .route("/api/stats",get(stats))
         .route("/ready",get(|State(p):State<Shared>|async move{
             if sqlx::query("SELECT 1 FROM hs_grants LIMIT 1").execute(&p.db.pool).await.is_ok(){StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE}
         }))

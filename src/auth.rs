@@ -88,14 +88,62 @@ impl User {
         );
         Ok(())
     }
+    // Acquire the same grant lock as issuance, rotation, revocation and role
+    // changes. Recheck the verifier after waiting for any upstream response.
+    pub async fn check_write(&self, tx: &mut crate::db::Tx<'_>, pg: bool, age: i64) -> Result<()> {
+        if !self.managed {
+            return Ok(());
+        }
+        let name = self.name.as_deref().unwrap_or_default();
+        if pg {
+            sqlx::query("SELECT g.id FROM hs_grants g JOIN hs_devices d ON g.subject=d.subject WHERE d.username=$1 FOR SHARE OF g")
+                .bind(name).fetch_one(&mut **tx).await?;
+        }
+        let row = Self::device(tx, name, age).await?;
+        ensure!(
+            row.is_some_and(|(stamp, write)| write && eq(&stamp, &self.stamp)),
+            "write access revoked"
+        );
+        Ok(())
+    }
+    async fn device(
+        conn: &mut sqlx::AnyConnection,
+        name: &str,
+        age: i64,
+    ) -> Result<Option<(String, bool)>> {
+        let now = Utc::now().timestamp();
+        let row = sqlx::query(
+            "SELECT d.verifier, CASE WHEN p.subject IS NOT NULL AND w.username IS NOT NULL
+             THEN 'write' ELSE 'read' END AS scope
+             FROM hs_devices d JOIN hs_grants g ON d.subject=g.subject
+             LEFT JOIN hs_publishers p ON p.subject=d.subject
+             LEFT JOIN hs_write_tokens w ON w.username=d.username
+             WHERE d.username=$1 AND d.revoked=0 AND d.expires>$2
+             AND g.active=1 AND g.checked>=$3 AND g.checked<=$4",
+        )
+        .bind(name)
+        .bind(now)
+        .bind(now - age)
+        .bind(now + 5)
+        .fetch_optional(conn)
+        .await?;
+        let Some(r) = row else { return Ok(None) };
+        Ok(Some((
+            r.try_get("verifier")?,
+            r.try_get::<String, _>("scope")? == "write",
+        )))
+    }
     async fn find(app: &App, name: &str) -> Result<Option<Self>> {
         if app.opt.managed_only || (app.opt.mixed_auth && name.starts_with("dev-")) {
-            let now = Utc::now().timestamp();
-            let stamp=sqlx::query_scalar::<_,String>("SELECT d.verifier FROM hs_devices d JOIN hs_grants g ON d.subject=g.subject WHERE d.username=$1 AND d.revoked=0 AND d.expires>$2 AND g.active=1 AND g.checked>=$3 AND g.checked<=$4")
-                .bind(name).bind(now).bind(now-app.opt.max_staleness).bind(now+5).fetch_optional(&app.db.pool).await?;
-            Ok(stamp.map(|stamp| Self {
+            let mut conn = app.db.pool.acquire().await?;
+            let device = Self::device(&mut conn, name, app.opt.max_staleness).await?;
+            Ok(device.map(|(stamp, write)| Self {
                 name: Some(name.into()),
-                perms: vec!["@read".into()],
+                perms: if write && !app.opt.read_only {
+                    vec!["@read".into(), "@report".into()]
+                } else {
+                    vec!["@read".into()]
+                },
                 stamp,
                 managed: true,
             }))

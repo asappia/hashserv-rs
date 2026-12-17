@@ -46,6 +46,8 @@ portal:
   bitbakeEndpoint: ""
   issuer: ""
   clientId: ""
+  # Exact OIDC subject strings for portal administrators. No first-user admin.
+  adminSubjects: []
   # Live checks use a SCIM 2.0 base URL or an HTTPS policy decision URL.
   accessMode: scim
   accessUrl: ""

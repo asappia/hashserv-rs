@@ -80,9 +80,10 @@ struct Options {
     db_password: Option<String>,
     #[arg(long)]
     reuseport: bool,
-    #[arg(long, requires = "read_only")]
+    /// Accept only portal credentials, subject to the endpoint access mode.
+    #[arg(long)]
     managed_only: bool,
-    /// Accept both native accounts and read-only portal credentials.
+    /// Accept native accounts and scoped portal credentials.
     #[arg(long, conflicts_with = "managed_only")]
     mixed_auth: bool,
     #[arg(long,env="HS_MAX_STALENESS",default_value="180",value_parser=clap::value_parser!(i64).range(2..=3600))]
@@ -293,8 +294,8 @@ async fn main() -> Result<()> {
         "reader cannot migrate, bootstrap or backfill"
     );
     ensure!(
-        !opt.managed_only || (opt.read_only && anon.is_empty()),
-        "managed access requires isolated reader"
+        !opt.managed_only || (anon.is_empty() && opt.admin_user.is_none()),
+        "managed access requires anonymous access and native bootstrap disabled"
     );
     ensure!(
         !opt.mixed_auth || anon.is_empty(),

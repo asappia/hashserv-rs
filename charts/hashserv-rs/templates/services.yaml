@@ -12,7 +12,7 @@
 {{- if not (has $auth (list "native" "managed" "mixed")) }}{{ fail "auth must be native, managed or mixed" }}{{ end -}}
 {{- if eq $config.mode "readWrite" -}}
 {{- $writes = true -}}
-{{- if eq $auth "managed" }}{{ fail "managed accounts are read-only. Use mixed for a shared server" }}{{ end -}}
+{{- if and (eq $auth "managed") $config.bootstrapSecret }}{{ fail "native bootstrap requires native or mixed auth" }}{{ end -}}
 {{- else -}}
 {{- if $config.bootstrapSecret }}{{ fail "bootstrapSecret requires a readWrite endpoint" }}{{ end -}}
 {{- if ne $auth "managed" }}{{- $restrict = false -}}{{ end -}}
@@ -162,6 +162,8 @@ spec:
             {{- if not (regexMatch "^[1-9][0-9]*$" (toString $p.tokenTTLDays)) }}
             {{- fail "portal.tokenTTLDays must be a positive whole number of days" }}
             {{- end }}
+            - name: HS_ADMIN_SUBJECTS
+              value: {{ $p.adminSubjects | toJson | quote }}
             - name: HS_TOKEN_TTL_DAYS
               value: {{ $p.tokenTTLDays | quote }}
             {{- range $env, $key := dict "HS_OIDC_SECRET" "oidc-secret" "HS_ACCESS_TOKEN" "access-token" }}
