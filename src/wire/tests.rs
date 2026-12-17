@@ -84,3 +84,43 @@ async fn websocket_skips_control_frames_and_rejects_binary_payloads() -> Result<
     assert!(server.recv().await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn limits_apply_before_chunk_reassembly_and_websocket_decoding() -> Result<()> {
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+    let bytes = Arc::new(Semaphore::new(64));
+    let (mut peer, server) = duplex(128);
+    let mut wire = Wire::bounded(server, false, Budget::new(bytes.clone(), true)).await?;
+    peer.write_all(b"{\"chunk-stream\":null}\n").await?;
+    let work = async move {
+        let _ = wire.read().await;
+    };
+    let handle = tokio::spawn(work);
+    tokio::task::yield_now().await;
+    assert!(bytes.available_permits() < 64);
+    handle.abort();
+    assert!(handle.await.unwrap_err().is_cancelled());
+    assert_eq!(bytes.available_permits(), 64);
+
+    let pool = Arc::new(Semaphore::new(128 * 1024));
+    let (a, b) = duplex(65536);
+    let server = Wire::bounded(a, true, Budget::new(pool.clone(), true));
+    let client = tokio_tungstenite::client_async("ws://localhost/", b);
+    let (server, client) = tokio::join!(server, client);
+    let mut wire = server?;
+    let (mut peer, _) = client?;
+    peer.send(Message::Text("x".repeat(crate::limits::PRE_AUTH).into()))
+        .await?;
+    assert!(wire.recv().await.is_err());
+    drop(wire);
+    assert_eq!(pool.available_permits(), 128 * 1024);
+    Ok(())
+}
+
+#[test]
+fn structural_limit_allows_long_metadata_but_rejects_unbounded_trees() {
+    let plain = json!({"info":"{}[],:\\\"".repeat(8192)});
+    assert_eq!(Wire::decode(&plain.to_string()).unwrap(), plain);
+    assert!(Wire::decode(&json!(vec![0; 4200]).to_string()).is_err());
+}

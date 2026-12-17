@@ -127,9 +127,11 @@ async fn invoke_errors_hide_database_details_and_close_the_session() -> Result<(
         }
         let get = json!({"get":{"method":"m","taskhash":"t"}});
         client.write(&get).await?;
-        assert!(timeout(Duration::from_secs(5), run(&server, &mut peer, None))
-            .await?
-            .is_err());
+        assert!(
+            timeout(Duration::from_secs(5), run(&server, &mut peer, None))
+                .await?
+                .is_err()
+        );
         drop(peer);
         if authenticated {
             assert_eq!(client.read().await?["result"], true);

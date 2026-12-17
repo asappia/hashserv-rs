@@ -6,6 +6,7 @@
 //! with transaction locks. A task mapping belongs to a method, while the
 //! existence check searches across methods.
 
+mod quota;
 use crate::{field, valid};
 use anyhow::{ensure, Result};
 use chrono::Utc;
@@ -32,6 +33,7 @@ const O: &[&str] = &[
 pub struct Db {
     pub pool: AnyPool,
     pub(crate) pg: bool,
+    quota: quota::Quota,
 }
 
 /// Transaction shared by persistence and authorization checks.
@@ -99,7 +101,7 @@ impl Db {
             })
             .connect(&url)
             .await?;
-        let db = Self { pool, pg };
+        let db = Self { pool, pg, quota: quota::Quota::load()? };
         if !ro && migrate {
             db.migrate().await?;
         }
@@ -135,6 +137,8 @@ impl Db {
             sqlx::query(&format!("CREATE TABLE IF NOT EXISTS {table} (id {id}, {fields})")).execute(&mut *tx).await?;
         }
         for sql in [
+            "CREATE TABLE IF NOT EXISTS hs_charges (kind TEXT NOT NULL, record_id BIGINT NOT NULL, principal TEXT NOT NULL, cost BIGINT NOT NULL, PRIMARY KEY(kind,record_id))",
+            "CREATE TABLE IF NOT EXISTS hs_usage (principal TEXT PRIMARY KEY, cost BIGINT NOT NULL, records BIGINT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS hs_publishers (subject TEXT PRIMARY KEY REFERENCES hs_grants(subject))",
             "CREATE TABLE IF NOT EXISTS hs_write_tokens (username TEXT PRIMARY KEY REFERENCES hs_devices(username))",
             "CREATE INDEX IF NOT EXISTS unihash_lookup_v1 ON unihashes_v3(unihash)",
@@ -250,6 +254,11 @@ impl Db {
         }
         Ok(())
     }
+    pub fn check_report(&self, d: &Value, owner: Option<&str>) -> Result<()> {
+        self.quota.check(d, owner)?;
+        Ok(())
+    }
+
     /// Record a report and return the winning unihash. A local mapping takes
     /// precedence over an upstream fallback. Cached reports can preserve upstream
     /// timestamps. Managed writes recheck the actor inside the transaction.
@@ -261,12 +270,15 @@ impl Db {
         cache: bool,
     ) -> Result<String> {
         let (m, t, proposed) = (field(d, "method")?, field(d, "taskhash")?, valid(d)?);
+        let owner = actor.and_then(|(user, _)| user.name.as_deref());
+        let sizes = self.quota.check(d, owner)?;
         let mut tx = self.pool.begin().await?;
         self.lock(&mut tx).await?;
-        if let Some((user, age)) = actor {
-            user.check_write(&mut tx, self.pg, age).await?;
-        }
-        let owner = actor.and_then(|(user, _)| user.name.as_deref());
+        let principal = match actor {
+            Some((user, age)) => user.check_write(&mut tx, self.pg, age).await?,
+            None => "upstream".to_string(),
+        };
+        let mut output = None;
         let mut winner = fallback.unwrap_or(proposed).to_owned();
         let mut insert = true;
         if let Some(o) = d["outhash"].as_str() {
@@ -282,9 +294,9 @@ impl Db {
                 "$4"
             };
             let sql = format!(
-                r#"INSERT INTO outhashes_v2(method,taskhash,outhash,created,owner,"PN","PV","PR",task,outhash_siginfo) VALUES($1,$2,$3,{date},$5,$6,$7,$8,$9,$10) ON CONFLICT(method,taskhash,outhash) DO NOTHING"#
+                r#"INSERT INTO outhashes_v2(method,taskhash,outhash,created,owner,"PN","PV","PR",task,outhash_siginfo) VALUES($1,$2,$3,{date},$5,$6,$7,$8,$9,$10) ON CONFLICT(method,taskhash,outhash) DO NOTHING RETURNING CAST(id AS BIGINT)"#
             );
-            let mut q = sqlx::query(&sql)
+            let mut q = sqlx::query_scalar::<_, i64>(&sql)
                 .bind(m)
                 .bind(t)
                 .bind(o)
@@ -293,16 +305,19 @@ impl Db {
             for col in &O[4..] {
                 q = q.bind(d[*col].as_str());
             }
-            insert = q.execute(&mut *tx).await?.rows_affected() > 0 || cache;
+            output = q.fetch_optional(&mut *tx).await?;
+            insert = output.is_some() || cache;
             if insert && !cache {
                 if let Some(u)=sqlx::query_scalar::<_,String>("SELECT u.unihash FROM outhashes_v2 o JOIN unihashes_v3 u ON u.method=o.method AND u.taskhash=o.taskhash WHERE o.method=$1 AND o.outhash=$2 AND o.taskhash<>$3 ORDER BY o.created,o.id LIMIT 1")
                     .bind(m).bind(o).bind(t).fetch_optional(&mut *tx).await? {winner=u;}
             }
         }
+        let mut mapping = None;
         if insert {
-            sqlx::query("INSERT INTO unihashes_v3(method,taskhash,unihash,gc_mark) VALUES($1,$2,$3,COALESCE((SELECT value FROM config WHERE name='gc-mark'),'')) ON CONFLICT(method,taskhash) DO NOTHING")
-                .bind(m).bind(t).bind(&winner).execute(&mut *tx).await?;
+            mapping = sqlx::query_scalar::<_, i64>("INSERT INTO unihashes_v3(method,taskhash,unihash,gc_mark) VALUES($1,$2,$3,COALESCE((SELECT value FROM config WHERE name='gc-mark'),'')) ON CONFLICT(method,taskhash) DO NOTHING RETURNING CAST(id AS BIGINT)")
+                .bind(m).bind(t).bind(&winner).fetch_optional(&mut *tx).await?;
         }
+        self.quota.charge(&mut tx, &principal, mapping, output, sizes).await?;
         let actual = sqlx::query_scalar::<_, String>(
             "SELECT unihash FROM unihashes_v3 WHERE method=$1 AND taskhash=$2",
         )
@@ -427,6 +442,9 @@ impl Db {
                 }
             }
             _ => anyhow::bail!("unknown maintenance command"),
+        }
+        if count > 0 && matches!(op, "gc-sweep" | "remove" | "clean-unused") {
+            quota::reconcile(&mut tx).await?;
         }
         tx.commit().await?;
         Ok(json!({"count":count}))

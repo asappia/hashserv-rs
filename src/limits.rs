@@ -173,3 +173,42 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
         Pin::new(&mut self.0).poll_shutdown(cx)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_slots_are_fair_and_returned_on_drop() {
+        let admission = Admission::new(8, 8, Duration::from_secs(10));
+        let peer = Some("192.0.2.1".parse().unwrap());
+        let first = admission.admit(peer).unwrap();
+        assert!(admission.admit(peer).is_none());
+        let second = admission.admit(Some("2001:db8::1".parse().unwrap())).unwrap();
+        assert!(admission.admit(None).is_none());
+        drop(first);
+        assert!(admission.admit(Some("2001:db8::2".parse().unwrap())).is_none());
+        assert!(admission.admit(peer).is_some());
+        drop(second);
+        assert!(admission.counts.lock().unwrap().peers.is_empty());
+    }
+
+    #[test]
+    fn byte_permits_span_fragments_and_survive_only_until_dispatch() {
+        let pool = Arc::new(Semaphore::new(12));
+        let a = Budget::new(pool.clone(), true);
+        let b = Budget::new(pool.clone(), true);
+        a.charge(4).unwrap();
+        a.finish(false);
+        a.charge(4).unwrap();
+        assert!(b.charge(5).is_err());
+        b.charge(4).unwrap();
+        assert_eq!(pool.available_permits(), 0);
+        a.finish(true);
+        assert_eq!(pool.available_permits(), 8);
+        a.charge(8).unwrap();
+        a.finish(false);
+        drop(b);
+        assert_eq!(pool.available_permits(), 12);
+    }
+}

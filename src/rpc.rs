@@ -152,6 +152,7 @@ async fn dispatch(app: &App, user: &mut User, op: &str, d: &Value) -> Result<Val
                 .await?
             } else {
                 let o = field(d, "outhash")?;
+                db.check_report(d, user.name.as_deref())?;
                 if app.opt.read_only || !user.can(app, "@report") {
                     lookup(
                         app,
@@ -354,11 +355,10 @@ async fn request(app: &App, w: &mut Wire, user: &mut User) -> Result<()> {
         | "get-user"
         | "get-all-users"
         | "become-user" => {}
-        "report-equiv" if !app.opt.read_only && (!user.managed || user.can(app, "@report")) => {
-        }
-        "reset-stats" | "backfill-wait" | "remove" | "gc-mark" | "gc-mark-stream"
-        | "gc-sweep" | "gc-status" | "clean-unused" | "refresh-token" | "set-user-perms"
-        | "new-user" | "delete-user"
+        "report-equiv" if !app.opt.read_only && (!user.managed || user.can(app, "@report")) => {}
+        "reset-stats" | "backfill-wait" | "remove" | "gc-mark" | "gc-mark-stream" | "gc-sweep"
+        | "gc-status" | "clean-unused" | "refresh-token" | "set-user-perms" | "new-user"
+        | "delete-user"
             if !app.opt.read_only && !user.managed => {}
         _ => anyhow::bail!("unrecognized command"),
     }
