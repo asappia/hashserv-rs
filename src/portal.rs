@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use crate::{auth::{random,verifier},db::{Db,Tx},identity::{Challenge,Identity,setting}};
+use anyhow::{ensure,Context,Result};
+use axum::{extract::{DefaultBodyLimit,Query,State},http::{HeaderMap,StatusCode},response::{Html,IntoResponse,Redirect,Response},routing::{get,post},Json,Router};
+use chrono::Utc;
+use serde::Deserialize;
+use serde_json::{json,Value};
+use sqlx::Row;
+use std::{collections::HashMap,sync::{Arc,Mutex},time::Duration};
+use uuid::Uuid;
+use futures_util::{stream,StreamExt};
+type Shared=Arc<Portal>;
+#[derive(Clone)]
+struct Session{subject:String,csrf:String,expires:i64,epoch:i64}
+struct Portal{
+    db:Db,id:Identity,endpoint:String,key:Vec<u8>,age:i64,ttl:i64,
+    challenges:Mutex<HashMap<String,Challenge>>,
+    sessions:Mutex<HashMap<String,Session>>,
+}
+fn now()->i64{Utc::now().timestamp()}
+async fn audit(tx:&mut Tx<'_>,subject:&str,action:&str,name:&str)->Result<()>{
+    sqlx::query("INSERT INTO hs_audit(subject,action,username,at_time) VALUES($1,$2,$3,$4)")
+        .bind(subject).bind(action).bind(name).bind(now()).execute(&mut **tx).await?;
+    Ok(())
+}
+impl Portal{
+    // A late grant can never override a denial committed during the Graph request.
+    async fn check(&self,token:&str,subject:&str,login:bool)->Result<i64>{
+        let before=now();
+        let epoch=sqlx::query_scalar::<_,i64>("SELECT epoch FROM hs_grants WHERE subject=$1")
+            .bind(subject).fetch_optional(&self.db.pool).await?.unwrap_or(0);
+        let allowed=self.id.entitled(token,subject).await?;
+        let mut tx=self.db.pool.begin().await?;
+        if !allowed{
+            sqlx::query("INSERT INTO hs_grants(subject,checked,active) VALUES($1,$2,0) ON CONFLICT(subject) DO UPDATE SET epoch=hs_grants.epoch+1,active=0,checked=excluded.checked")
+                .bind(subject).bind(before).execute(&mut *tx).await?;
+            sqlx::query("UPDATE hs_devices SET revoked=1 WHERE subject=$1 AND revoked=0").bind(subject).execute(&mut *tx).await?;
+            audit(&mut tx,subject,"deny","").await?;
+            tx.commit().await?;
+            anyhow::bail!("directory denial")
+        }
+        ensure!(now()-before<self.age,"stale directory data");
+        let rows=if epoch==0 && login{
+            sqlx::query("INSERT INTO hs_grants(subject,checked) VALUES($1,$2) ON CONFLICT(subject) DO NOTHING").bind(subject).bind(before).execute(&mut *tx).await?
+        }else{
+            sqlx::query("UPDATE hs_grants SET checked=$1,active=1 WHERE subject=$2 AND epoch=$3 AND checked<=$4 AND (active=1 OR $5=1)")
+                .bind(before).bind(subject).bind(epoch).bind(before).bind(i64::from(login)).execute(&mut *tx).await?
+        };
+        ensure!(rows.rows_affected()==1,"concurrent grant change");
+        if login{audit(&mut tx,subject,"login","").await?;}
+        tx.commit().await?;
+        Ok(epoch.max(1))
+    }
+    async fn reconcile(&self)->Result<()>{
+        let token=self.id.access_token().await?;
+        let subjects=sqlx::query_scalar::<_,String>("SELECT subject FROM hs_grants WHERE active=1 AND (checked>$1 OR EXISTS(SELECT 1 FROM hs_devices d WHERE d.subject=hs_grants.subject AND revoked=0 AND expires>$2))")
+            .bind(now()-900).bind(now()).fetch_all(&self.db.pool).await?;
+        stream::iter(subjects).for_each_concurrent(8,|s|{
+            let token=&token;
+            async move{if self.check(token,&s,false).await.is_err(){eprintln!("directory check denied or unavailable");}}
+        }).await;
+        Ok(())
+    }
+    async fn session(&self,h:&HeaderMap,csrf:bool)->Result<Session>{
+        let id=cookie(h,"__Host-hs").context("no session")?;
+        let session=self.sessions.lock().unwrap().get(id).cloned().context("unknown session")?;
+        ensure!(session.expires>now(),"expired");
+        if csrf {ensure!(h.get("x-csrf-token").and_then(|v|v.to_str().ok())==Some(session.csrf.as_str()),"CSRF check failed");}
+        let grant=sqlx::query("SELECT 1 FROM hs_grants WHERE subject=$1 AND epoch=$2 AND active=1 AND checked>=$3")
+            .bind(&session.subject).bind(session.epoch).bind(now()-self.age).fetch_optional(&self.db.pool).await?;
+        ensure!(grant.is_some(),"revoked session");
+        Ok(session)
+    }
+    async fn devices(&self,s:&Session)->Result<Value>{
+        let rows=sqlx::query("SELECT username,label,expires FROM hs_devices WHERE subject=$1 AND revoked=0 AND expires>$2 ORDER BY id")
+            .bind(&s.subject).bind(now()).fetch_all(&self.db.pool).await?;
+        let mut devices=vec![];
+        for r in rows{
+            devices.push(json!({"username":r.try_get::<String,_>("username")?,"label":r.try_get::<String,_>("label")?,"expires":r.try_get::<i64,_>("expires")?}));
+        }
+        Ok(json!({"devices":devices,"csrf":s.csrf,"endpoint":self.endpoint,"ttl":self.ttl}))
+    }
+    async fn change(&self,s:&Session,d:Action)->Result<Value>{
+        let issue=matches!(d.action.as_str(),"create"|"rotate");
+        if issue{
+            let token=self.id.access_token().await?;
+            ensure!(self.check(&token,&s.subject,false).await?==s.epoch,"access changed");
+        }
+        let mut tx=self.db.pool.begin().await?;
+        let lock=sqlx::query("UPDATE hs_grants SET checked=checked WHERE subject=$1 AND epoch=$2 AND active=1 AND checked>=$3")
+            .bind(&s.subject).bind(s.epoch).bind(now()-self.age).execute(&mut *tx).await?;
+        ensure!(lock.rows_affected()==1,"invalid session");
+        let name=d.username.as_deref().unwrap_or("");
+        let mut result=json!({"ok":true});
+        match d.action.as_str(){
+            "revoke-all"=>{
+                sqlx::query("UPDATE hs_devices SET revoked=1 WHERE subject=$1").bind(&s.subject).execute(&mut *tx).await?;
+                sqlx::query("UPDATE hs_grants SET epoch=epoch+1 WHERE subject=$1").bind(&s.subject).execute(&mut *tx).await?;
+                audit(&mut tx,&s.subject,"revoke-all","").await?;
+            }
+            "revoke"=>{
+                let n=sqlx::query("UPDATE hs_devices SET revoked=1 WHERE subject=$1 AND username=$2 AND revoked=0")
+                    .bind(&s.subject).bind(name).execute(&mut *tx).await?.rows_affected();
+                ensure!(n==1,"unknown device");
+                audit(&mut tx,&s.subject,"revoke",name).await?;
+            }
+            "create"|"rotate"=>{
+                let username=if d.action=="create"{format!("dev-{}",Uuid::new_v4())}else{name.to_owned()};
+                let secret=random();
+                let stamp=verifier(&self.key,&username,&secret);
+                let expires=now()+self.ttl;
+                if d.action=="rotate"{
+                    let n=sqlx::query("UPDATE hs_devices SET verifier=$1,expires=$2 WHERE username=$3 AND subject=$4 AND revoked=0 AND expires>$5")
+                        .bind(&stamp).bind(expires).bind(&username).bind(&s.subject).bind(now()).execute(&mut *tx).await?.rows_affected();
+                    ensure!(n==1,"unknown device");
+                }else{
+                    let label=d.label.as_deref().unwrap_or("").trim();
+                    ensure!(!label.is_empty()&&label.len()<=80&&!label.chars().any(char::is_control),"invalid label");
+                    let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM hs_devices WHERE subject=$1 AND revoked=0 AND expires>$2")
+                        .bind(&s.subject).bind(now()).fetch_one(&mut *tx).await?;
+                    ensure!(count<10,"device quota exceeded");
+                    sqlx::query("INSERT INTO hs_devices(username,subject,label,verifier,expires) VALUES($1,$2,$3,$4,$5)")
+                        .bind(&username).bind(&s.subject).bind(label).bind(&stamp).bind(expires).execute(&mut *tx).await?;
+                }
+                audit(&mut tx,&s.subject,&d.action,&username).await?;
+                result=json!({"username":username,"token":secret,"expires":expires,"endpoint":self.endpoint});
+            }
+            _=>anyhow::bail!("invalid action")
+        }
+        tx.commit().await?;
+        Ok(result)
+    }
+}
+fn cookie<'a>(h:&'a HeaderMap,key:&str)->Option<&'a str>{
+    h.get("cookie")?.to_str().ok()?.split(';').filter_map(|v|v.trim().split_once('=')).find(|(k,_)|*k==key).map(|(_,v)|v)
+}
+fn set_cookie(key:&str,value:&str,seconds:i64)->String{
+    format!("{key}={value}; Path=/; Max-Age={seconds}; HttpOnly; Secure; SameSite=Lax")
+}
+async fn login(State(p):State<Shared>)->Result<Response,StatusCode>{
+    let (challenge,url)=p.id.begin().map_err(|_|StatusCode::INTERNAL_SERVER_ERROR)?;
+    let id=random();
+    let mut pending=p.challenges.lock().unwrap();
+    pending.retain(|_,c|c.expires>now());
+    if pending.len()>=4096{return Err(StatusCode::TOO_MANY_REQUESTS)}
+    pending.insert(id.clone(),challenge);
+    Ok(([("set-cookie",set_cookie("__Host-hs-login",&id,300))],Redirect::to(&url)).into_response())
+}
+#[derive(Deserialize)]
+struct Callback{state:String,code:String}
+async fn callback(State(p):State<Shared>,h:HeaderMap,Query(q):Query<Callback>)->Result<Response,StatusCode>{
+    let deny=StatusCode::FORBIDDEN;
+    let key=cookie(&h,"__Host-hs-login").ok_or(deny)?;
+    let c=p.challenges.lock().unwrap().remove(key).ok_or(deny)?;
+    if c.expires<=now()||c.state!=q.state{return Err(deny)}
+    let subject=p.id.exchange(&c,&q.code).await.map_err(|_|deny)?;
+    let token=p.id.access_token().await.map_err(|_|deny)?;
+    let epoch=p.check(&token,&subject,true).await.map_err(|_|deny)?;
+    let id=random();
+    let mut sessions=p.sessions.lock().unwrap();
+    sessions.retain(|_,s|s.expires>now());
+    if sessions.len()>=16384{return Err(StatusCode::TOO_MANY_REQUESTS)}
+    if let Some(old)=cookie(&h,"__Host-hs"){sessions.remove(old);}
+    sessions.insert(id.clone(),Session{subject,epoch,csrf:random(),expires:now()+900});
+    Ok(([("set-cookie",set_cookie("__Host-hs",&id,900)),("set-cookie",set_cookie("__Host-hs-login","",0))],Redirect::to("/")).into_response())
+}
+async fn list(State(p):State<Shared>,h:HeaderMap)->Result<Json<Value>,StatusCode>{
+    let session=p.session(&h,false).await.map_err(|_|StatusCode::UNAUTHORIZED)?;
+    p.devices(&session).await.map(Json).map_err(|_|StatusCode::SERVICE_UNAVAILABLE)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Action{action:String,username:Option<String>,label:Option<String>}
+async fn change(State(p):State<Shared>,h:HeaderMap,Json(d):Json<Action>)->Result<Json<Value>,StatusCode>{
+    let session=p.session(&h,true).await.map_err(|_|StatusCode::FORBIDDEN)?;
+    p.change(&session,d).await.map(Json).map_err(|_|StatusCode::FORBIDDEN)
+}
+async fn logout(State(p):State<Shared>,h:HeaderMap)->Result<Response,StatusCode>{
+    let id=cookie(&h,"__Host-hs").ok_or(StatusCode::UNAUTHORIZED)?;
+    let mut sessions=p.sessions.lock().unwrap();
+    if sessions.get(id).is_some_and(|s|h.get("x-csrf-token").is_some_and(|v|v==s.csrf.as_str())){
+        sessions.remove(id);
+        return Ok(([("set-cookie",set_cookie("__Host-hs","",0))],StatusCode::NO_CONTENT).into_response())
+    }
+    Err(StatusCode::FORBIDDEN)
+}
+pub async fn serve(db:Db,addr:&str,age:i64)->Result<()>{
+    let endpoint=setting("HS_BITBAKE_ENDPOINT")?;
+    let url=url::Url::parse(&endpoint)?;
+    ensure!(url.scheme()=="wss" && url.host().is_some() && url.username().is_empty() && url.password().is_none() && !endpoint.chars().any(char::is_whitespace),"expected WSS endpoint");
+    let ttl=std::env::var("HS_TOKEN_TTL").unwrap_or("86400".into()).parse()?;
+    let period=std::env::var("HS_SYNC_PERIOD").unwrap_or("60".into()).parse::<i64>()?;
+    ensure!((1..=604800).contains(&ttl)&&period>0&&period<age,"invalid credential or sync lifetime");
+    let p=Arc::new(Portal{db,id:Identity::new()?,endpoint,key:crate::device_key()?,age,ttl,challenges:Mutex::default(),sessions:Mutex::default()});
+    let worker=p.clone();
+    tokio::spawn(async move{
+        loop{
+            if worker.reconcile().await.is_err(){eprintln!("directory reconciliation unavailable");}
+            tokio::time::sleep(Duration::from_secs(period as u64)).await;
+        }
+    });
+    let routes=Router::new().route("/",get(||async{Html(include_str!("../web/index.html"))}))
+        .route("/app.js",get(||async{([("content-type","text/javascript")],include_str!("../web/app.js"))}))
+        .route("/main.css",get(||async{([("content-type","text/css")],include_str!("../web/main.css"))}))
+        .route("/login",get(login)).route("/callback",get(callback))
+        .route("/api/devices",get(list).post(change)).route("/logout",post(logout))
+        .route("/ready",get(|State(p):State<Shared>|async move{
+            if sqlx::query("SELECT 1 FROM hs_grants LIMIT 1").execute(&p.db.pool).await.is_ok(){StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE}
+        }))
+        .layer(DefaultBodyLimit::max(4096))
+        .layer(axum::middleware::map_response(|mut r:Response|async move{
+            for (k,v) in [("cache-control","no-store"),("referrer-policy","no-referrer"),("x-content-type-options","nosniff"),
+                ("content-security-policy","default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'")]{
+                r.headers_mut().insert(k,v.parse().unwrap());
+            }
+            r
+        })).with_state(p);
+    let listener=tokio::net::TcpListener::bind(addr).await?;
+    println!("{}",listener.local_addr()?);
+    axum::serve(listener,routes).with_graceful_shutdown(crate::shutdown()).await?;
+    Ok(())
+}

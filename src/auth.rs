@@ -1,148 +1,241 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use crate::{field, App};
 use anyhow::{ensure, Result};
-use base64::{engine::general_purpose::{URL_SAFE_NO_PAD,STANDARD}, Engine};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
 use chrono::Utc;
-use hmac::{Hmac,Mac};
-use rand::{rngs::OsRng,RngCore};
-use serde_json::{json,Value};
-use sha2::{Digest,Sha256};
+use hmac::{Hmac, Mac};
+use rand::{rngs::OsRng, RngCore};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::Row;
-use subtle::ConstantTimeEq;
 use std::time::Duration;
+use subtle::ConstantTimeEq;
 
-const ALL: &[&str]=&["@all","@db-admin","@read","@report","@user-admin"];
-pub fn random()->String{
-    let mut b=[0u8;48];OsRng.fill_bytes(&mut b);
+const ALL: &[&str] = &["@all", "@db-admin", "@read", "@report", "@user-admin"];
+pub fn random() -> String {
+    let mut b = [0u8; 48];
+    OsRng.fill_bytes(&mut b);
     URL_SAFE_NO_PAD.encode(b)
 }
-fn token()->String {random().replace('-',".")}
-fn hash(salt:&str,secret:&str)->String {
-    let digest=Sha256::new().chain_update(salt).chain_update(secret).finalize();
+fn token() -> String {
+    random().replace('-', ".")
+}
+fn hash(salt: &str, secret: &str) -> String {
+    let digest = Sha256::new()
+        .chain_update(salt)
+        .chain_update(secret)
+        .finalize();
     format!("sha256:{salt}:{digest:x}")
 }
-fn native_hash(secret:&str)->String{hash(&format!("{:016x}",OsRng.next_u64()),secret)}
-pub fn verifier(key:&[u8],username:&str,secret:&str)->String{
-    let mut mac=Hmac::<Sha256>::new_from_slice(key).expect("HMAC supports arbitrary keys");
-    mac.update(b"hashserv-rs/device/v1\0"); mac.update(username.as_bytes());mac.update(&[0]);mac.update(secret.as_bytes());
+fn native_hash(secret: &str) -> String {
+    hash(&format!("{:016x}", OsRng.next_u64()), secret)
+}
+pub fn verifier(key: &[u8], username: &str, secret: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC supports arbitrary keys");
+    mac.update(b"hashserv-rs/device/v1\0");
+    mac.update(username.as_bytes());
+    mac.update(&[0]);
+    mac.update(secret.as_bytes());
     STANDARD.encode(mac.finalize().into_bytes())
 }
-fn eq(x:&str,y:&str)->bool{bool::from(x.as_bytes().ct_eq(y.as_bytes()))}
-pub fn parse_perms(mut p:Vec<String>)->Result<Vec<String>> {
-    p.retain(|v|v!="@none");p.sort();p.dedup();
-    let unknown=p.iter().filter(|v|!ALL.contains(&v.as_str())).cloned().collect::<Vec<_>>();
-    ensure!(unknown.is_empty(),"Unknown permissions {}",unknown.join(", "));
+fn eq(x: &str, y: &str) -> bool {
+    bool::from(x.as_bytes().ct_eq(y.as_bytes()))
+}
+pub fn parse_perms(mut p: Vec<String>) -> Result<Vec<String>> {
+    p.retain(|v| v != "@none");
+    p.sort();
+    p.dedup();
+    let unknown = p
+        .iter()
+        .filter(|v| !ALL.contains(&v.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
+    ensure!(
+        unknown.is_empty(),
+        "Unknown permissions {}",
+        unknown.join(", ")
+    );
     Ok(p)
 }
-fn expanded(p:&[String])->Value{
-    if p.iter().any(|v|v=="@all"){json!(ALL)}else{json!(p)}
+fn expanded(p: &[String]) -> Value {
+    if p.iter().any(|v| v == "@all") {
+        json!(ALL)
+    } else {
+        json!(p)
+    }
 }
-#[derive(Default,Clone)]
+#[derive(Default, Clone)]
 pub struct User {
-    pub name:Option<String>,
-    perms:Vec<String>,
-    stamp:String,
+    pub name: Option<String>,
+    perms: Vec<String>,
+    stamp: String,
 }
 impl User {
-    pub fn can(&self,app:&App,perm:&str)->bool{
-        let allows=|perms:&[String]|perms.iter().any(|p|p==perm||p=="@all");
-        allows(&self.perms) || (perm!="@user-admin" && allows(&app.anon))
+    pub fn can(&self, app: &App, perm: &str) -> bool {
+        let allows = |perms: &[String]| perms.iter().any(|p| p == perm || p == "@all");
+        allows(&self.perms) || (perm != "@user-admin" && allows(&app.anon))
     }
-    pub fn require(&self,app:&App,perm:&str)->Result<()>{
-        ensure!(self.can(app,perm),"{} is not allowed to access permissions(s) {}",self.name.as_deref().unwrap_or("Anonymous user"),perm);
+    pub fn require(&self, app: &App, perm: &str) -> Result<()> {
+        ensure!(
+            self.can(app, perm),
+            "{} is not allowed to access permissions(s) {}",
+            self.name.as_deref().unwrap_or("Anonymous user"),
+            perm
+        );
         Ok(())
     }
-    async fn find(app:&App,name:&str)->Result<Option<Self>>{
+    async fn find(app: &App, name: &str) -> Result<Option<Self>> {
         if app.opt.managed_only {
-            let now=Utc::now().timestamp();
+            let now = Utc::now().timestamp();
             let stamp=sqlx::query_scalar::<_,String>("SELECT d.verifier FROM hs_devices d JOIN hs_grants g ON d.subject=g.subject WHERE d.username=$1 AND d.revoked=0 AND d.expires>$2 AND g.active=1 AND g.checked>=$3 AND g.checked<=$4")
                 .bind(name).bind(now).bind(now-app.opt.max_staleness).bind(now+5).fetch_optional(&app.db.pool).await?;
-            Ok(stamp.map(|stamp|Self{name:Some(name.into()),perms:vec!["@read".into()],stamp}))
-        }else{
-            let row=sqlx::query("SELECT token,permissions FROM users WHERE username=$1").bind(name).fetch_optional(&app.db.pool).await?;
-            let Some(r)=row else{return Ok(None)};
-            Ok(Some(Self{name:Some(name.into()),perms:parse_perms(r.try_get::<String,_>("permissions")?.split_whitespace().map(String::from).collect())?,stamp:r.try_get("token")?}))
+            Ok(stamp.map(|stamp| Self {
+                name: Some(name.into()),
+                perms: vec!["@read".into()],
+                stamp,
+            }))
+        } else {
+            let row = sqlx::query("SELECT token,permissions FROM users WHERE username=$1")
+                .bind(name)
+                .fetch_optional(&app.db.pool)
+                .await?;
+            let Some(r) = row else { return Ok(None) };
+            Ok(Some(Self {
+                name: Some(name.into()),
+                perms: parse_perms(
+                    r.try_get::<String, _>("permissions")?
+                        .split_whitespace()
+                        .map(String::from)
+                        .collect(),
+                )?,
+                stamp: r.try_get("token")?,
+            }))
         }
     }
-    pub async fn check(&self,app:&App)->Result<()> {
-        if let Some(name)=&self.name {
-            let valid=Self::find(app,name).await?.is_some_and(|u|eq(&u.stamp,&self.stamp)&&u.perms==self.perms);
-            ensure!(valid,"Credential expired or revoked");
+    pub async fn check(&self, app: &App) -> Result<()> {
+        if let Some(name) = &self.name {
+            let valid = Self::find(app, name)
+                .await?
+                .is_some_and(|u| eq(&u.stamp, &self.stamp) && u.perms == self.perms);
+            ensure!(valid, "Credential expired or revoked");
         }
         Ok(())
     }
-    pub async fn authenticate(&mut self,app:&App,d:&Value)->Result<Value>{
-        let name=field(d,"username")?;
-        let secret=field(d,"token")?;
-        if let Some(u)=Self::find(app,name).await?{
-            let check=if app.opt.managed_only{verifier(&app.key,name,secret)}
-                else{hash(u.stamp.split(':').nth(1).unwrap_or(""),secret)};
-            if eq(&check,&u.stamp){
-                *self=u;
-                return Ok(json!({"result":true,"username":name,"permissions":self.perms}))
+    pub async fn authenticate(&mut self, app: &App, d: &Value) -> Result<Value> {
+        let name = field(d, "username")?;
+        let secret = field(d, "token")?;
+        if let Some(u) = Self::find(app, name).await? {
+            let check = if app.opt.managed_only {
+                verifier(&app.key, name, secret)
+            } else {
+                hash(u.stamp.split(':').nth(1).unwrap_or(""), secret)
+            };
+            if eq(&check, &u.stamp) {
+                *self = u;
+                return Ok(json!({"result":true,"username":name,"permissions":self.perms}));
             }
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
-        anyhow::bail!("Unable to authenticate as {}",name)
+        anyhow::bail!("Unable to authenticate as {}", name)
     }
-    pub async fn admin(&mut self,app:&App,op:&str,d:&Value)->Result<Value>{
-        let own=self.name.as_deref();
-        let name=d.get("username").and_then(Value::as_str).or(own).unwrap_or("").to_string();
-        if !(matches!(op,"refresh-token"|"delete-user"|"get-user") && own==Some(&name)) {
-            self.require(app,"@user-admin")?;
+    pub async fn admin(&mut self, app: &App, op: &str, d: &Value) -> Result<Value> {
+        let own = self.name.as_deref();
+        let name = d
+            .get("username")
+            .and_then(Value::as_str)
+            .or(own)
+            .unwrap_or("")
+            .to_string();
+        if !(matches!(op, "refresh-token" | "delete-user" | "get-user") && own == Some(&name)) {
+            self.require(app, "@user-admin")?;
         }
-        let pool=&app.db.pool;
-        let mut result=json!({"username":name});
-        match op{
-            "get-user"|"become-user"=>{
-                let Some(u)=Self::find(app,&name).await? else{
-                    ensure!(op=="get-user","User {} doesn't exist",name);
-                    return Ok(Value::Null)
+        let pool = &app.db.pool;
+        let mut result = json!({"username":name});
+        match op {
+            "get-user" | "become-user" => {
+                let Some(u) = Self::find(app, &name).await? else {
+                    ensure!(op == "get-user", "User {} doesn't exist", name);
+                    return Ok(Value::Null);
                 };
-                result["permissions"]=expanded(&u.perms);
-                if op=="become-user"{*self=u;}
+                result["permissions"] = expanded(&u.perms);
+                if op == "become-user" {
+                    *self = u;
+                }
             }
-            "get-all-users"=>{
-                let mut users=vec![];
-                for r in sqlx::query("SELECT username,permissions FROM users ORDER BY username").fetch_all(pool).await?{
-                    let p=parse_perms(r.try_get::<String,_>("permissions")?.split_whitespace().map(String::from).collect())?;
+            "get-all-users" => {
+                let mut users = vec![];
+                for r in sqlx::query("SELECT username,permissions FROM users ORDER BY username")
+                    .fetch_all(pool)
+                    .await?
+                {
+                    let p = parse_perms(
+                        r.try_get::<String, _>("permissions")?
+                            .split_whitespace()
+                            .map(String::from)
+                            .collect(),
+                    )?;
                     users.push(json!({"username":r.try_get::<String,_>("username")?,"permissions":expanded(&p)}));
                 }
-                return Ok(json!({"users":users}))
+                return Ok(json!({"users":users}));
             }
-            "new-user"|"set-user-perms"=>{
-                let p=parse_perms(serde_json::from_value(d["permissions"].clone()).map_err(|_|anyhow::anyhow!("Unexpected type for permissions"))?)?;
-                result["permissions"]=expanded(&p);
-                if op=="new-user"{
-                    let secret=token();
+            "new-user" | "set-user-perms" => {
+                let p = parse_perms(
+                    serde_json::from_value(d["permissions"].clone())
+                        .map_err(|_| anyhow::anyhow!("Unexpected type for permissions"))?,
+                )?;
+                result["permissions"] = expanded(&p);
+                if op == "new-user" {
+                    let secret = token();
                     let n=sqlx::query("INSERT INTO users(username,permissions,token) VALUES($1,$2,$3) ON CONFLICT(username) DO NOTHING")
                         .bind(&name).bind(p.join(" ")).bind(native_hash(&secret)).execute(pool).await?.rows_affected();
-                    ensure!(n==1,"Cannot create new user '{}'",name);
-                    result["token"]=json!(secret);
-                }else{
-                    let n=sqlx::query("UPDATE users SET permissions=$1 WHERE username=$2").bind(p.join(" ")).bind(&name).execute(pool).await?.rows_affected();
-                    ensure!(n==1,"No user named '{}' exists",name);
+                    ensure!(n == 1, "Cannot create new user '{}'", name);
+                    result["token"] = json!(secret);
+                } else {
+                    let n = sqlx::query("UPDATE users SET permissions=$1 WHERE username=$2")
+                        .bind(p.join(" "))
+                        .bind(&name)
+                        .execute(pool)
+                        .await?
+                        .rows_affected();
+                    ensure!(n == 1, "No user named '{}' exists", name);
                 }
             }
-            "refresh-token"=>{
-                let secret=token();
-                let stamp=native_hash(&secret);
-                let n=sqlx::query("UPDATE users SET token=$1 WHERE username=$2").bind(&stamp).bind(&name).execute(pool).await?.rows_affected();
-                ensure!(n==1,"No user named '{}' exists",name);
-                if own==Some(&name){self.stamp=stamp;}
-                result["token"]=json!(secret);
+            "refresh-token" => {
+                let secret = token();
+                let stamp = native_hash(&secret);
+                let n = sqlx::query("UPDATE users SET token=$1 WHERE username=$2")
+                    .bind(&stamp)
+                    .bind(&name)
+                    .execute(pool)
+                    .await?
+                    .rows_affected();
+                ensure!(n == 1, "No user named '{}' exists", name);
+                if own == Some(&name) {
+                    self.stamp = stamp;
+                }
+                result["token"] = json!(secret);
             }
-            "delete-user"=>{
-                let n=sqlx::query("DELETE FROM users WHERE username=$1").bind(&name).execute(pool).await?.rows_affected();
-                ensure!(n==1,"No user named '{}' exists",name);
+            "delete-user" => {
+                let n = sqlx::query("DELETE FROM users WHERE username=$1")
+                    .bind(&name)
+                    .execute(pool)
+                    .await?
+                    .rows_affected();
+                ensure!(n == 1, "No user named '{}' exists", name);
             }
-            _=>anyhow::bail!("Unknown user command")
+            _ => anyhow::bail!("Unknown user command"),
         }
         Ok(result)
     }
 }
-pub async fn bootstrap(app:&App,name:&str,secret:&str)->Result<()>{
-    ensure!(!secret.is_empty()&&!name.is_empty()&&!app.opt.read_only,"invalid bootstrap configuration");
+pub async fn bootstrap(app: &App, name: &str, secret: &str) -> Result<()> {
+    ensure!(
+        !secret.is_empty() && !name.is_empty() && !app.opt.read_only,
+        "invalid bootstrap configuration"
+    );
     sqlx::query("INSERT INTO users(username,permissions,token) VALUES($1,'@all',$2) ON CONFLICT(username) DO UPDATE SET permissions='@all',token=excluded.token")
         .bind(name).bind(native_hash(secret)).execute(&app.db.pool).await?;
     Ok(())
@@ -150,9 +243,11 @@ pub async fn bootstrap(app:&App,name:&str,secret:&str)->Result<()>{
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]fn different_users_have_different_verifiers(){
-        assert_ne!(verifier(b"key","a","bc"),verifier(b"key","ab","c"));
-        assert_eq!(token().len(),64);assert_ne!(token(),token());
+    #[test]
+    fn different_users_have_different_verifiers() {
+        assert_ne!(verifier(b"key", "a", "bc"), verifier(b"key", "ab", "c"));
+        assert_eq!(token().len(), 64);
+        assert_ne!(token(), token());
         assert!(parse_perms(vec!["@root".into()]).is_err());
     }
 }

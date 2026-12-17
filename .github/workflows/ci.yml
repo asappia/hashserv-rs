@@ -32,7 +32,7 @@ jobs:
       - name: Check and compile
         run: |
           cargo fmt --all
-          git diff -- src | gzip | base64 -w 500 | sed 's/^/FORMAT /'
+          git diff -- src examples | gzip | base64 -w 500 | sed 's/^/FORMAT /'
           cargo test --locked --quiet --all-targets
           cargo build --locked --quiet --bins
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
