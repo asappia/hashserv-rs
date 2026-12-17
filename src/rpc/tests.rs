@@ -94,7 +94,7 @@ async fn streams_preserve_order_and_return_to_rpc_after_end() -> Result<()> {
     client.write(&json!({"gc-status":null})).await?;
     client.write(&json!({"ping":null})).await?;
     client.write(&json!({"ping":null,"auth":null})).await?;
-    let err = timeout(Duration::from_secs(5), run(&server, &mut peer)).await?;
+    let err = timeout(Duration::from_secs(5), run(&server, &mut peer, None)).await?;
     assert_eq!(err.unwrap_err().to_string(), "invalid request");
     drop(peer);
     assert_eq!(client.read().await?["result"], true);
@@ -127,7 +127,7 @@ async fn invoke_errors_hide_database_details_and_close_the_session() -> Result<(
         }
         let get = json!({"get":{"method":"m","taskhash":"t"}});
         client.write(&get).await?;
-        assert!(timeout(Duration::from_secs(5), run(&server, &mut peer))
+        assert!(timeout(Duration::from_secs(5), run(&server, &mut peer, None))
             .await?
             .is_err());
         drop(peer);

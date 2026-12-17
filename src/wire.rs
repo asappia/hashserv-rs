@@ -6,6 +6,7 @@
 //! carry one text message at a time. Streaming RPCs switch to plain text until
 //! the peer sends `END` or an empty line.
 
+use crate::limits::{Budget, Metered};
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::{json, Value};
@@ -32,15 +33,33 @@ enum Transport {
     Web(Box<dyn Web>),
 }
 /// One bidirectional transport with JSON and plain-text modes.
-pub struct Wire(Transport);
+pub struct Wire(Transport, Option<Budget>);
 impl Wire {
+    pub async fn bounded<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        io: T,
+        ws: bool,
+        budget: Budget,
+    ) -> Result<Self> {
+        let mut wire = Self::accept(Metered(io, budget.clone()), ws).await?;
+        wire.1 = Some(budget);
+        Ok(wire)
+    }
+
+    pub fn finish(&self, authorized: bool) {
+        if let Some(budget) = &self.1 {
+            budget.finish(authorized);
+        }
+    }
+
     /// Wrap a server stream, upgrading to WebSocket when requested.
     pub async fn accept<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         io: T,
         ws: bool,
     ) -> Result<Self> {
-        Ok(Self(if ws {
+        let transport = if ws {
             let cfg = WebSocketConfig::default()
+                .read_buffer_size(8192)
+                .write_buffer_size(8192)
                 .max_message_size(Some(MAX))
                 .max_frame_size(Some(MAX));
             Transport::Web(Box::new(accept_async_with_config(io, Some(cfg)).await?))
@@ -49,7 +68,8 @@ impl Wire {
                 Box::new(io),
                 LinesCodec::new_with_max_length(65536),
             ))
-        }))
+        };
+        Ok(Self(transport, None))
     }
     /// Open an upstream transport, exchange headers and optionally authenticate.
     pub async fn connect(opt: &crate::Options) -> Result<Self> {
@@ -57,7 +77,7 @@ impl Wire {
         let mut w = if let Some(path) = addr.strip_prefix("unix://") {
             Self::accept(UnixStream::connect(path).await?, false).await?
         } else if addr.starts_with("ws://") || addr.starts_with("wss://") {
-            Self(Transport::Web(Box::new(connect_async(addr).await?.0)))
+            Self(Transport::Web(Box::new(connect_async(addr).await?.0)), None)
         } else {
             let stream = TcpStream::connect(addr).await?;
             stream.set_nodelay(true)?;
@@ -119,9 +139,28 @@ impl Wire {
         }
         Ok(())
     }
+    // Reject excessive structural work before allocating a serde_json tree.
+    // Long strings (including signature metadata) are a single scalar.
+    fn decode(text: &str) -> Result<Value> {
+        let (mut quoted, mut escape, mut nodes) = (false, false, 0);
+        for ch in text.bytes() {
+            if escape {
+                escape = false;
+            } else if quoted && ch == b'\\' {
+                escape = true;
+            } else if ch == b'"' {
+                quoted = !quoted;
+            } else if !quoted && matches!(ch, b'[' | b'{' | b',' | b':') {
+                nodes += 1;
+                ensure!(nodes <= 4096, "too many JSON elements");
+            }
+        }
+        Ok(serde_json::from_str(text)?)
+    }
+
     /// Decode a JSON request, reassembling line-based chunks when necessary.
     pub async fn read(&mut self) -> Result<Value> {
-        let v: Value = serde_json::from_str(&self.recv().await?)?;
+        let v = Self::decode(&self.recv().await?)?;
         if matches!(self.0, Transport::Lines(_)) && v.get("chunk-stream").is_some() {
             let mut body = String::new();
             loop {
@@ -132,7 +171,7 @@ impl Wire {
                 ensure!(body.len() + s.len() <= MAX, "request too large");
                 body.push_str(&s);
             }
-            Ok(serde_json::from_str(&body)?)
+            Self::decode(&body)
         } else {
             Ok(v)
         }
