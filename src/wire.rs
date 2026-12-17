@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use anyhow::{bail,ensure,Context,Result};
+use futures_util::{Sink,SinkExt,Stream,StreamExt};
+use serde_json::{json,Value};
+use tokio::{io::{AsyncRead,AsyncWrite},net::{TcpStream,UnixStream}};
+use tokio_tungstenite::{accept_async_with_config,connect_async,tungstenite::{protocol::WebSocketConfig,Message,Error}};
+use tokio_util::codec::{Framed,LinesCodec};
+
+const MAX:usize=16*1024*1024;
+trait Io:AsyncRead+AsyncWrite+Unpin+Send{}
+impl<T:AsyncRead+AsyncWrite+Unpin+Send> Io for T{}
+trait Web:Stream<Item=Result<Message,Error>>+Sink<Message,Error=Error>+Unpin+Send{}
+impl<T:Stream<Item=Result<Message,Error>>+Sink<Message,Error=Error>+Unpin+Send> Web for T{}
+enum Transport{Lines(Framed<Box<dyn Io>,LinesCodec>),Web(Box<dyn Web>)}
+pub struct Wire(Transport);
+impl Wire{
+    pub async fn accept<T:AsyncRead+AsyncWrite+Unpin+Send+'static>(io:T,ws:bool)->Result<Self>{
+        Ok(Self(if ws{
+            let cfg=WebSocketConfig::default().max_message_size(Some(MAX)).max_frame_size(Some(MAX));
+            Transport::Web(Box::new(accept_async_with_config(io,Some(cfg)).await?))
+        }else{
+            Transport::Lines(Framed::new(Box::new(io),LinesCodec::new_with_max_length(65536)))
+        }))
+    }
+    pub async fn connect(opt:&crate::Options)->Result<Self>{
+        let addr=opt.upstream.as_deref().context("missing upstream")?;
+        let mut w=if let Some(path)=addr.strip_prefix("unix://"){
+            Self::accept(UnixStream::connect(path).await?,false).await?
+        }else if addr.starts_with("ws://")||addr.starts_with("wss://"){
+            Self(Transport::Web(Box::new(connect_async(addr).await?.0)))
+        }else{
+            let stream=TcpStream::connect(addr).await?;stream.set_nodelay(true)?;
+            Self::accept(stream,false).await?
+        };
+        w.send("OEHASHEQUIV 1.1").await?;
+        w.send("needs-headers: false").await?;
+        w.send("").await?;
+        if let Some(name)=&opt.upstream_user{
+            w.write(&json!({"auth":{"username":name,"token":opt.upstream_token}})).await?;
+            ensure!(w.read().await?["result"]==true,"upstream authentication failed");
+        }
+        Ok(w)
+    }
+    pub async fn handshake(&mut self)->Result<()>{
+        ensure!(self.recv().await?=="OEHASHEQUIV 1.1","bad greeting");
+        let mut reply=false;
+        for _ in 0..64 {
+            let line=self.recv().await?;
+            if line.is_empty(){
+                if reply {self.send("").await?;}
+                return Ok(())
+            }
+            let (k,v)=line.split_once(':').context("invalid header")?;
+            if k.eq_ignore_ascii_case("needs-headers"){reply=v.trim()=="true";}
+        }
+        bail!("too many headers")
+    }
+    pub async fn recv(&mut self)->Result<String>{
+        match &mut self.0{
+            Transport::Lines(lines)=>Ok(lines.next().await.context("EOF")??),
+            Transport::Web(ws)=>loop{
+                match ws.next().await.context("EOF")??{
+                    Message::Text(t)=>{ensure!(t.len()<=MAX,"frame too large");return Ok(t.to_string())},
+                    Message::Ping(_) | Message::Pong(_)=>{},
+                    _=>bail!("closed or invalid frame")
+                }
+            }
+        }
+    }
+    pub async fn send(&mut self,s:&str)->Result<()>{
+        match &mut self.0{
+            Transport::Lines(lines)=>lines.send(s.to_owned()).await?,
+            Transport::Web(ws)=>ws.send(Message::Text(s.into())).await?
+        }
+        Ok(())
+    }
+    pub async fn read(&mut self)->Result<Value>{
+        let v:Value=serde_json::from_str(&self.recv().await?)?;
+        if matches!(self.0,Transport::Lines(_)) && v.get("chunk-stream").is_some(){
+            let mut body=String::new();
+            loop{
+                let s=self.recv().await?;
+                if s.is_empty(){break;}
+                ensure!(body.len()+s.len()<=MAX,"request too large");
+                body.push_str(&s);
+            }
+            Ok(serde_json::from_str(&body)?)
+        }else{Ok(v)}
+    }
+    pub async fn write(&mut self,v:&Value)->Result<()>{
+        let text=serde_json::to_string(v)?;
+        ensure!(text.len()<=MAX,"reply too large");
+        if matches!(self.0,Transport::Lines(_)) && text.len()>=32767{
+            self.send(r#"{"chunk-stream":null}"#).await?;
+            let mut rest=text.as_str();
+            while !rest.is_empty(){
+                let mut n=32766.min(rest.len());
+                while !rest.is_char_boundary(n){n-=1;}
+                self.send(&rest[..n]).await?;
+                rest=&rest[n..];
+            }
+            self.send("").await
+        }else{self.send(&text).await}
+    }
+}

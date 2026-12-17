@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: GPL-2.0-only
+mod auth;
+mod db;
+mod rpc;
+mod wire;
+use anyhow::{ensure,Context,Result};
+use axum::{Router,routing::get,http::StatusCode};
+use clap::Parser;
+use serde_json::Value;
+use std::{io::{BufReader,Write},fs::File,os::unix::fs::PermissionsExt,sync::{Arc,Mutex,atomic::{AtomicU64,Ordering}},time::Duration};
+use tokio::{net::{TcpListener,UnixListener,TcpSocket},sync::Semaphore,time::timeout};
+use tokio_rustls::{TlsAcceptor,rustls::{self,ServerConfig}};
+use wire::Wire;
+
+#[derive(Parser)]
+#[command(version,about)]
+struct Options{
+    #[arg(short,long,env="HASHSERVER_BIND",default_value="unix://./hashserve.sock")]
+    bind:String,
+    #[arg(short,long,env="HASHSERVER_DB",default_value="./hashserv.db",hide_env_values=true)]
+    database:String,
+    #[arg(short,long,env="HASHSERVER_LOG_LEVEL",default_value="WARNING")]
+    log:String,
+    #[arg(short,long,env="HASHSERVER_UPSTREAM")]
+    upstream:Option<String>,
+    #[arg(long,env="HASHSERVER_UPSTREAM_USER",requires="upstream_token")]
+    upstream_user:Option<String>,
+    #[arg(long,env="HASHSERVER_UPSTREAM_TOKEN",hide_env_values=true,requires="upstream_user")]
+    upstream_token:Option<String>,
+    #[arg(short,long,env="HASHSERVER_READ_ONLY",value_parser=clap::builder::BoolishValueParser::new())]
+    read_only:bool,
+    #[arg(long,env="HASHSERVER_ANON_PERMS",default_value="@none")]
+    anon_perms:String,
+    #[arg(long,env="HASHSERVER_ADMIN_USER",requires="admin_password")]
+    admin_user:Option<String>,
+    #[arg(long,env="HASHSERVER_ADMIN_PASSWORD",hide_env_values=true,requires="admin_user")]
+    admin_password:Option<String>,
+    #[arg(long,env="HASHSERVER_DB_USERNAME")]
+    db_username:Option<String>,
+    #[arg(long,env="HASHSERVER_DB_PASSWORD",hide_env_values=true)]
+    db_password:Option<String>,
+    #[arg(long)]reuseport:bool,
+    #[arg(long,requires="read_only")]managed_only:bool,
+    #[arg(long,env="HS_MAX_STALENESS",default_value="180",value_parser=clap::value_parser!(i64).range(2..=3600))]
+    max_staleness:i64,
+    #[arg(long,default_value="512")]max_connections:usize,
+    #[arg(long,env="HS_METRICS_BIND")]metrics_bind:Option<String>,
+    #[arg(long)]tls_cert:Option<String>,
+    #[arg(long)]tls_key:Option<String>,
+    #[arg(long)]migrate_only:bool,
+}
+struct App{
+    db:db::Db,opt:Options,anon:Vec<String>,key:Vec<u8>,
+    stats:Mutex<rpc::Stats>,requests:AtomicU64,errors:AtomicU64,
+    slots:Arc<Semaphore>,
+    queue:tokio::sync::mpsc::Sender<rpc::Work>,
+}
+fn field<'a>(d:&'a Value,k:&str)->Result<&'a str>{
+    d[k].as_str().with_context(||format!("missing string field {k}"))
+}
+fn valid(d:&Value)->Result<&str>{
+    let u=d["unihash"].as_str().unwrap_or("");
+    ensure!(u.len()==64 && u.bytes().all(|c|c.is_ascii_hexdigit()&&!c.is_ascii_uppercase()),"Invalid unihash");
+    Ok(u)
+}
+fn device_key()->Result<Vec<u8>>{
+    let key=std::env::var("HS_DEVICE_KEY").context("missing HS_DEVICE_KEY")?;
+    ensure!(key.len()>=32,"HS_DEVICE_KEY is too short");
+    Ok(key.into_bytes())
+}
+fn tls(opt:&Options)->Result<TlsAcceptor>{
+    let certs=rustls_pemfile::certs(&mut BufReader::new(File::open(opt.tls_cert.as_ref().context("missing certificate")?)?)).collect::<std::io::Result<Vec<_>>>()?;
+    let key=rustls_pemfile::private_key(&mut BufReader::new(File::open(opt.tls_key.as_ref().context("missing key")?)?))?.context("invalid TLS key")?;
+    Ok(TlsAcceptor::from(Arc::new(ServerConfig::builder().with_no_client_auth().with_single_cert(certs,key)?)))
+}
+async fn metrics(app:Arc<App>,bind:&str)->Result<()>{
+    let listener=TcpListener::bind(bind).await?;
+    let db=app.db.clone();
+    let routes=Router::new().route("/live",get(||async{"ok"}))
+        .route("/ready",get(move||async move{
+            if sqlx::query("SELECT 1 FROM unihashes_v3 LIMIT 1").execute(&db.pool).await.is_ok(){StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE}
+        })).route("/metrics",get(move||async move{
+            format!("hashserv_requests_total {}\nhashserv_errors_total {}\nhashserv_connections {}\n",app.requests.load(Ordering::Relaxed),app.errors.load(Ordering::Relaxed),app.opt.max_connections-app.slots.available_permits())
+        }));
+    tokio::spawn(async move{let _=axum::serve(listener,routes).await;});
+    Ok(())
+}
+fn spawn<T:tokio::io::AsyncRead+tokio::io::AsyncWrite+Unpin+Send+'static>(app:Arc<App>,io:T,ws:bool,tls:Option<TlsAcceptor>){
+    let Ok(permit)=app.slots.clone().try_acquire_owned() else{return};
+    tokio::spawn(async move{
+        let _hold=permit;
+        let init=async{
+            let mut wire=match tls{Some(a)=>Wire::accept(a.accept(io).await?,true).await?,None=>Wire::accept(io,ws).await?};
+            wire.handshake().await?;
+            Ok::<_,anyhow::Error>(wire)
+        };
+        if let Ok(Ok(mut wire))=timeout(Duration::from_secs(15),init).await{
+            if let Err(e)=rpc::run(&app,&mut wire).await{
+                if app.opt.log.eq_ignore_ascii_case("debug") && e.to_string()!="EOF"{eprintln!("connection ended: {}",e);}
+            }
+        }
+    });
+}
+async fn listen(app:Arc<App>)->Result<()>{
+    let opt=&app.opt;
+    if let Some(path)=opt.bind.strip_prefix("unix://"){
+        use std::os::fd::AsRawFd;
+        let path=std::path::Path::new(path);
+        let dir=File::open(path.parent().unwrap_or(std::path::Path::new(".")).to_str().filter(|v|!v.is_empty()).unwrap_or("."))?;
+        let short=std::path::PathBuf::from(format!("/proc/self/fd/{}",dir.as_raw_fd())).join(path.file_name().context("socket name")?);
+        let listener=UnixListener::bind(if path.as_os_str().len()>=106 {short.as_path()}else{path})?;
+        std::fs::set_permissions(path,std::fs::Permissions::from_mode(0o660))?;
+        println!("{}",opt.bind);std::io::stdout().flush()?;
+        loop{tokio::select!{
+            _=shutdown()=>{std::fs::remove_file(path)?;return Ok(())}
+            result=listener.accept()=>spawn(app.clone(),result?.0,false,None)
+        }}
+    }
+    let prefix=if opt.bind.starts_with("wss://"){"wss://"}else if opt.bind.starts_with("ws://"){"ws://"}else{""};
+    let addr=opt.bind[prefix.len()..].split('/').next().unwrap();
+    let addr=if addr.starts_with(':'){format!("0.0.0.0{addr}")}else{addr.to_owned()};
+    let addr=tokio::net::lookup_host(addr).await?.next().context("no bind address")?;
+    let socket=if addr.is_ipv4(){TcpSocket::new_v4()?}else{TcpSocket::new_v6()?};
+    socket.set_reuseaddr(true)?;
+    if opt.reuseport{socket.set_reuseport(true)?;}
+    socket.bind(addr)?;
+    let listener=socket.listen(1024)?;
+    let acceptor=if prefix=="wss://"{Some(tls(opt)?)}else{ensure!(opt.tls_cert.is_none()&&opt.tls_key.is_none(),"TLS needs wss://");None};
+    println!("{prefix}{}",listener.local_addr()?);std::io::stdout().flush()?;
+    loop{tokio::select!{
+        _=shutdown()=>return Ok(()),
+        result=listener.accept()=>{let (io,_)=result?;io.set_nodelay(true)?;spawn(app.clone(),io,!prefix.is_empty(),acceptor.clone());}
+    }}
+}
+async fn shutdown(){
+    use tokio::signal::unix::{signal,SignalKind};
+    let mut term=signal(SignalKind::terminate()).expect("SIGTERM");
+    tokio::select!{_=term.recv()=>(),_=tokio::signal::ctrl_c()=>()}
+}
+#[tokio::main]
+async fn main()->Result<()>{
+    let _=rustls::crypto::ring::default_provider().install_default();
+    let opt=Options::parse();
+    let anon=auth::parse_perms(opt.anon_perms.split(',').filter(|v|!v.is_empty()).map(String::from).collect())?;
+    ensure!(!anon.iter().any(|v|v=="@all"||v=="@user-admin"),"anonymous user management forbidden");
+    ensure!(!opt.read_only || (opt.upstream.is_none()&&!opt.migrate_only&&opt.admin_user.is_none()),"reader cannot migrate, bootstrap or backfill");
+    ensure!(!opt.managed_only || (opt.read_only && anon.is_empty()),"managed access requires isolated reader");
+    let key=if opt.managed_only{device_key()?}else{vec![]};
+    if let Some(s)=&opt.db_username{std::env::set_var("HASHSERVER_DB_USERNAME",s);}
+    if let Some(s)=&opt.db_password{std::env::set_var("HASHSERVER_DB_PASSWORD",s);}
+    let db=db::Db::open(&opt.database,opt.read_only,true).await?;
+    let slots=Arc::new(Semaphore::new(opt.max_connections));
+    let (queue,rx)=tokio::sync::mpsc::channel(8192);
+    let app=Arc::new(App{db,opt,anon,key,slots,queue,stats:Mutex::default(),requests:AtomicU64::new(0),errors:AtomicU64::new(0)});
+    tokio::spawn(rpc::backfill(Arc::downgrade(&app),rx));
+    if let (Some(n),Some(p))=(&app.opt.admin_user,&app.opt.admin_password){auth::bootstrap(&app,n,p).await?;}
+    if app.opt.migrate_only{return Ok(())}
+    if let Some(addr)=&app.opt.metrics_bind{metrics(app.clone(),addr).await?;}
+    listen(app).await
+}

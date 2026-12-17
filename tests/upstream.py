@@ -1,0 +1,69 @@
+"""Run upstream client, transport and command line tests against Rust processes."""
+import os
+from pathlib import Path
+import selectors
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+import bb
+import hashserv.tests as suite
+
+BINARY = Path("target/debug/hashserv-rs").resolve()
+suite.bb = bb
+suite.Client = suite.create_client
+
+
+def stop(self, server):
+    if server and server.process.poll() is None:
+        server.process.terminate()
+        server.process.wait(timeout=10)
+    if server:
+        server.process.stdout.close()
+
+
+def start(self, dbpath=None, upstream=None, read_only=False, prefunc=None,
+          anon_perms=suite.DEFAULT_ANON_PERMS, admin_username=None, admin_password=None, addr=None):
+    self.server_index += 1
+    addr = addr or self.get_server_addr(self.server_index)
+    dbpath = dbpath or self.make_dbpath()
+    args = [BINARY, "-d", dbpath, "-b", addr, "--anon-perms", ",".join(anon_perms) or "@none"]
+    if upstream:
+        args += ["-u", upstream]
+    if read_only:
+        args += ["-r"]
+    env = dict(os.environ, TOKIO_WORKER_THREADS="2")
+    if admin_username:
+        env.update(HASHSERVER_ADMIN_USER=admin_username, HASHSERVER_ADMIN_PASSWORD=admin_password)
+    proc = subprocess.Popen(args, stdout=subprocess.PIPE, text=True, env=env)
+    server = SimpleNamespace(dbpath=dbpath, process=proc)
+    self.addCleanup(self.stop_server, server)
+    with selectors.DefaultSelector() as sel:
+        sel.register(proc.stdout, selectors.EVENT_READ)
+        if not sel.select(timeout=15):
+            raise TimeoutError("no address from server")
+        server.address = proc.stdout.readline().strip()
+        if not server.address:
+            raise RuntimeError("server failed to start")
+    return server
+
+
+if __name__ == "__main__":
+    suite.HashEquivalenceTestSetup.start_server = start
+    suite.HashEquivalenceTestSetup.stop_server = stop
+    tests = unittest.TestSuite()
+    for cls in (suite.TestHashEquivalenceTCPServer, suite.TestHashEquivalenceUnixServer,
+                suite.TestHashEquivalenceWebsocketServer, suite.TestHashEquivalenceUnixServerLongPath,
+                suite.TestHashEquivalenceClient):
+        for name in unittest.defaultTestLoader.getTestCaseNames(cls):
+            # This exercises a Python multiprocessing hook before serve_forever.
+            if name == "test_slow_server_start":
+                continue
+            if name == "test_stress" and cls not in (suite.TestHashEquivalenceTCPServer, suite.TestHashEquivalenceClient):
+                continue
+            tests.addTest(cls(name))
+    with tempfile.TemporaryDirectory() as work:
+        os.chdir(work)
+        result = unittest.TextTestRunner(verbosity=2, buffer=True).run(tests)
+    raise SystemExit(0 if result.wasSuccessful() and not result.skipped and result.testsRun >= 150 else 1)
