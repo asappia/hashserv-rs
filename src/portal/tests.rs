@@ -247,7 +247,11 @@ async fn login_consumes_state_once_and_logout_needs_the_session_csrf_token() -> 
     let old = session(&p, "old").await?;
     let login = request(&p, &old, "/login", Value::Null).await?;
     assert_eq!(login.status(), StatusCode::SEE_OTHER);
-    let pending = login.headers()["set-cookie"].to_str()?.split(';').next().unwrap();
+    let pending = login.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap();
     let mut h = old.clone();
     h.insert("cookie", format!("{pending}; __Host-hs=old").parse()?);
     let state = {
@@ -263,7 +267,11 @@ async fn login_consumes_state_once_and_logout_needs_the_session_csrf_token() -> 
     assert!(p.session(&old, false).await.is_err());
     let replay = request(&p, &h, &callback, Value::Null).await?;
     assert_eq!(replay.status(), StatusCode::FORBIDDEN);
-    let cookie = success.headers()["set-cookie"].to_str()?.split(';').next().unwrap();
+    let cookie = success.headers()["set-cookie"]
+        .to_str()?
+        .split(';')
+        .next()
+        .unwrap();
     h.insert("cookie", cookie.parse()?);
     let state = api(&p, &h, DEVICES, Value::Null).await?;
     assert_eq!(state["admin"], false);
@@ -272,7 +280,9 @@ async fn login_consumes_state_once_and_logout_needs_the_session_csrf_token() -> 
     h.insert("x-csrf-token", state["csrf"].as_str().unwrap().parse()?);
     let logout = request(&p, &h, "/logout", json!({})).await?;
     assert_eq!(logout.status(), StatusCode::NO_CONTENT);
-    assert!(logout.headers()["set-cookie"].to_str()?.contains("Max-Age=0"));
+    assert!(logout.headers()["set-cookie"]
+        .to_str()?
+        .contains("Max-Age=0"));
     let denied = request(&p, &h, DEVICES, Value::Null).await?;
     assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
     Ok(())

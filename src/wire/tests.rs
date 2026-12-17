@@ -75,7 +75,10 @@ async fn websocket_skips_control_frames_and_rejects_binary_payloads() -> Result<
     assert_eq!(server.recv().await?, "query");
     server.send("result").await?;
     assert_eq!(client.next().await.unwrap()?, Message::Pong(vec![1].into()));
-    assert_eq!(client.next().await.unwrap()?, Message::Text("result".into()));
+    assert_eq!(
+        client.next().await.unwrap()?,
+        Message::Text("result".into())
+    );
     client.send(Message::Binary(vec![2].into())).await?;
     assert!(server.recv().await.is_err());
     Ok(())

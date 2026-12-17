@@ -197,3 +197,81 @@ async fn upstream_stream_forwards_only_misses_and_backfills_metadata() -> Result
     .await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn authenticated_upstream_denial_fails_one_drain_without_caching_the_hash() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?.to_string();
+    let server = app(&[
+        "--upstream",
+        &addr,
+        "--upstream-user",
+        "cache",
+        "--upstream-token",
+        "fixture",
+    ])
+    .await?;
+    let mut admin = operator(&server).await?;
+    let upstream = async {
+        let mut peer = accept_upstream(&listener).await?;
+        let auth = json!({"auth":{"username":"cache","token":"fixture"}});
+        assert_eq!(peer.read().await?, auth);
+        peer.write(&json!({"result":true})).await?;
+        assert_eq!(peer.read().await?["get"]["all"], true);
+        peer.write(&json!({"invoke-error":{"message":"denied"}}))
+            .await
+    };
+    let local = async {
+        let item = row("m", "remote", &"b".repeat(64));
+        server.queue.send(Work::Fetch(item)).await?;
+        let drain = dispatch(&server, &mut admin, "backfill-wait", &Value::Null);
+        assert_eq!(
+            drain.await.unwrap_err().to_string(),
+            "upstream backfill failed"
+        );
+        let next = dispatch(&server, &mut admin, "backfill-wait", &Value::Null).await?;
+        assert_eq!(next["tasks"], 0);
+        assert!(server.db.get("m", "remote").await?.is_none());
+        assert_eq!(server.errors.load(Ordering::Relaxed), 1);
+        Ok::<(), anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::try_join!(upstream, local)
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reports_preserve_the_upstream_mapping_and_lookup_populates_the_cache() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?.to_string();
+    let server = app(&["--upstream", &addr]).await?;
+    let mut admin = operator(&server).await?;
+    let upstream = async {
+        let mut peer = accept_upstream(&listener).await?;
+        let q = peer.read().await?;
+        assert_eq!(q["get-outhash"]["outhash"], "same");
+        peer.write(&row("m", "other", &"c".repeat(64))).await?;
+        let mut peer = accept_upstream(&listener).await?;
+        assert_eq!(peer.read().await?["get"]["taskhash"], "remote");
+        peer.write(&row("m", "remote", &"d".repeat(64))).await
+    };
+    let local = async {
+        let mut report = row("m", "local", &"a".repeat(64));
+        report["outhash"] = json!("same");
+        let answer = dispatch(&server, &mut admin, "report", &report).await?;
+        assert_eq!(answer, row("m", "local", &"c".repeat(64)));
+        let q = json!({"taskhash":"remote","method":"m"});
+        let fetched = lookup(&server, "get", &q).await?;
+        assert_eq!(fetched, row("m", "remote", &"d".repeat(64)));
+        let cached = server.db.get("m", "remote").await?;
+        assert_eq!(cached, Some("d".repeat(64)));
+        Ok::<(), anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::try_join!(upstream, local)
+    })
+    .await??;
+    Ok(())
+}

@@ -121,7 +121,11 @@ async fn readiness_depends_on_storage_but_liveness_does_not() -> Result<()> {
     use tower::ServiceExt;
     let server = app(&[]).await?;
     let router = metrics_routes(server.clone());
-    let get = |path: &str| router.clone().oneshot(Request::get(path).body(Body::empty()).unwrap());
+    let get = |path: &str| {
+        router
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+    };
     assert_eq!(get("/ready").await?.status(), StatusCode::OK);
     let _slot = server.slots.acquire().await?;
     server.requests.store(25, Ordering::Relaxed);
@@ -138,7 +142,10 @@ async fn readiness_depends_on_storage_but_liveness_does_not() -> Result<()> {
         assert!(text.lines().any(|s| s == line));
     }
     server.db.pool.close().await;
-    assert_eq!(get("/ready").await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        get("/ready").await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
     assert_eq!(get("/live").await?.status(), StatusCode::OK);
     Ok(())
 }
@@ -147,16 +154,55 @@ async fn readiness_depends_on_storage_but_liveness_does_not() -> Result<()> {
 async fn incompatible_tls_and_listener_settings_never_start_serving() -> Result<()> {
     for (addr, args, expected) in [
         ("wss://127.0.0.1:0", vec![], "missing certificate"),
-        ("ws://127.0.0.1:0", vec!["--tls-cert", "/dev/null"], "TLS needs wss://"),
-        ("wss://127.0.0.1:0", vec!["--tls-cert", "/dev/null", "--tls-key", "/dev/null"], "invalid TLS key"),
+        (
+            "ws://127.0.0.1:0",
+            vec!["--tls-cert", "/dev/null"],
+            "TLS needs wss://",
+        ),
+        (
+            "wss://127.0.0.1:0",
+            vec!["--tls-cert", "/dev/null", "--tls-key", "/dev/null"],
+            "invalid TLS key",
+        ),
     ] {
         let base = [
-            "server", "--database", ":memory:", "--bind", addr,
-            "--metrics-bind", "127.0.0.1:0",
+            "server",
+            "--database",
+            ":memory:",
+            "--bind",
+            addr,
+            "--metrics-bind",
+            "127.0.0.1:0",
         ];
         let opt = Options::try_parse_from(base.into_iter().chain(args))?;
-        let err = timeout(Duration::from_secs(5), run(opt)).await?.unwrap_err();
+        let err = timeout(Duration::from_secs(5), run(opt))
+            .await?
+            .unwrap_err();
         assert!(err.to_string().contains(expected), "{err}");
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn unix_listener_sets_group_permissions_and_serves_bitbake_requests() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("hashserv-{}.sock", uuid::Uuid::new_v4()));
+    let addr = format!("unix://{}", path.display());
+    let server = app(&["--bind", &addr]).await?;
+    let client = Options::try_parse_from(["client", "--upstream", &addr])?;
+    let exchange = async {
+        let permissions = std::fs::metadata(&path)?.permissions();
+        assert_eq!(permissions.mode() & 0o777, 0o660);
+        let mut wire = Wire::connect(&client).await?;
+        wire.write(&json!({"ping":null})).await?;
+        assert_eq!(wire.read().await?, json!({"alive":true}));
+        Ok::<(), anyhow::Error>(())
+    };
+    // Binding happens on the first poll, before the listener waits for a client.
+    let result = tokio::select! {
+        biased;
+        exit = listen(server) => return exit,
+        result = timeout(Duration::from_secs(5), exchange) => result,
+    };
+    std::fs::remove_file(path)?;
+    result?
 }

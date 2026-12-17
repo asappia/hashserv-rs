@@ -16,7 +16,7 @@ async fn memory_databases_are_private_and_paths_cannot_override_open_mode() -> R
     a.record(&report("a", "out", &"a".repeat(64)), None, None, false)
         .await?;
     assert_eq!(b.get("m", "a").await?, None);
-    for path in ["file?mode=rw", "file#fragment"] {
+    for path in [":memory:", "file?mode=rw", "file#fragment"] {
         assert!(Db::open(path, true, false).await.is_err());
     }
     Ok(())
@@ -138,5 +138,21 @@ async fn remove_uses_bound_values_and_rolls_back_invalid_filters() -> Result<()>
     assert_eq!(db.maintenance("remove", &query).await?["count"], 2);
     assert!(db.get("m", task).await?.is_none());
     assert!(db.maintenance("unknown", &Value::Null).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn usage_counts_distinguish_mappings_from_output_rows() -> Result<()> {
+    let db = database().await?;
+    let data = report("task", "out", &"e".repeat(64));
+    for _ in 0..2 {
+        db.record(&data, None, None, false).await?;
+    }
+    let mapping = json!({"method":"m","taskhash":"other","unihash":"e".repeat(64)});
+    db.record(&mapping, None, None, false).await?;
+    let stats = db.maintenance("get-db-usage", &Value::Null).await?;
+    assert_eq!(stats["usage"]["unihashes_v3"]["rows"], 2);
+    assert_eq!(stats["usage"]["outhashes_v2"]["rows"], 1);
+    assert_eq!(stats["usage"]["users"]["rows"], 0);
     Ok(())
 }
