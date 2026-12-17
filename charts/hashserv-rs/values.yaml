@@ -35,7 +35,8 @@ portal:
   enabled: false
   existingSecret: hashserv-identity
   syncPeriod: 60
-  tokenTTL: 86400
+  # Lifetime of newly created or rotated device credentials in whole days.
+  tokenTTLDays: 90
   publicUrl: ""
   bitbakeEndpoint: ""
   issuer: ""

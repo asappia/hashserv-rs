@@ -1,18 +1,17 @@
 <!DOCTYPE html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>BitBake credentials · hashserv-rs</title>
+<title>hashserv-rs</title>
 <link rel="stylesheet" href="/main.css"><script defer src="/app.js"></script>
-</head><body>
+</head><body class="signed-out">
 <header><strong><span>#</span> hashserv-rs</strong><button id="logout" hidden>Sign out</button></header>
 <main>
-<p class="eyebrow">BITBAKE &nbsp; / &nbsp; DEVELOPER ACCESS</p>
-<h1>Build credentials</h1>
 <section id="welcome" hidden>
-<p>Sign in with your organization to create a read-only credential for each build machine.</p>
-<a class="primary" href="/login">Sign in with SAML &nbsp; →</a>
+<a class="primary" href="/login">Sign in with SAML</a>
 </section>
 <section id="account" hidden>
+<p class="eyebrow">BITBAKE &nbsp; / &nbsp; DEVELOPER ACCESS</p>
+<h1>Build credentials</h1>
 <p>Use one credential per device. Access is read-only. <span id="lifetime"></span></p>
 <form id="create"><label for="label">Device name</label>
 <div><input id="label" required maxlength="80" placeholder="e.g. build-laptop"><button class="primary">Create credential</button></div></form>

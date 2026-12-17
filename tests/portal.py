@@ -121,6 +121,12 @@ def check(db, directory):
                     "HS_BITBAKE_ENDPOINT":ro, "HS_SYNC_PERIOD":"1", "HS_TEST_AUTHORITY":authority,
                     "HS_OIDC_ISSUER":authority+"/realms/fixture", "HS_PORTAL_URL":"https://portal.invalid",
                     "HS_OIDC_CLIENT":"portal", "HS_OIDC_SECRET":"fixture", "HS_GRAPH_SECRET":"fixture"}
+        # Exercise the binary default on SQLite and an explicit override on PostgreSQL.
+        days = 90
+        if str(db).startswith("postgres"):
+            days = 100
+            settings["HS_TOKEN_TTL_DAYS"] = str(days)
+        ttl = days * 86400
         base = "http://" + enter(server(db, "--portal-bind", "127.0.0.1:0", env=settings))
         assert requests.get(base, timeout=5).status_code == 200
         for mode in ("nonce","tid","idp","aud","iss","signature","expired"):
@@ -129,14 +135,21 @@ def check(db, directory):
         url = base+"/api/devices"
 
         def action(name, code=200, **data):
+            started = int(time.time())
             r = requests.post(url, headers=session, json=dict(action=name, **data), timeout=8)
             assert r.status_code == code, (name, r.status_code)
             if code == 200:
-                return r.json()
+                result = r.json()
+                if name in ("create", "rotate"):
+                    assert started + ttl <= result["expires"] <= int(time.time()) + ttl
+                return result
 
         assert requests.post(url, headers={"Cookie":session["Cookie"]}, json={"action":"create"}, timeout=5).status_code == 403
         first = action("create", label="laptop")
-        assert first["token"] not in requests.get(url, headers=session, timeout=5).text
+        listing = requests.get(url, headers=session, timeout=5)
+        assert first["token"] not in listing.text
+        assert listing.json()["ttl"] == ttl
+        assert listing.json()["devices"][0]["expires"] == first["expires"]
         original = session
         state["other"] = str(uuid.uuid4())
         session = login(base)
@@ -149,6 +162,8 @@ def check(db, directory):
             assert live.get_user()["permissions"] == ["@read"]
             assert live.get_unihash(METHOD, "a") == digest("a")
             current = action("rotate", username=first["username"])
+            assert current["username"] == first["username"]
+            assert current["token"] != first["token"]
             denied(lambda: live.get_unihash(METHOD, "a"))
         with client(writer, current) as c:
             denied(lambda: c.get_taskhash(METHOD, "a"))
@@ -193,6 +208,7 @@ def check(db, directory):
             with sqlite3.connect(db) as c:
                 assert first["token"] not in "\n".join(c.iterdump())
                 assert c.execute("SELECT count(*) FROM hs_audit WHERE action='deny'").fetchone()[0] >= 3
+        print(f"{days}-day token issuance and rotation passed")
         print("OIDC, CSRF, WSS, Graph denial, stale data and live streams on two readers passed")
 
 

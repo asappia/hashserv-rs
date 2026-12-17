@@ -21,3 +21,8 @@ ingress = next(d for d in portal if d["kind"]=="Ingress")
 assert "writer" not in str(ingress)
 reader = next(d for d in portal if d["kind"]=="Deployment" and d["metadata"]["name"].endswith("-reader"))
 assert "--managed-only" in reader["spec"]["template"]["spec"]["containers"][0]["args"]
+for profile, days in (("portal", "90"), ("portal100", "100")):
+    pod = next(d for d in resources(profile) if d["kind"] == "Deployment" and d["metadata"]["name"].endswith("-portal"))
+    env = {e["name"]: e for e in pod["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert env["HS_TOKEN_TTL_DAYS"]["value"] == days
+    assert "HS_TOKEN_TTL" not in env

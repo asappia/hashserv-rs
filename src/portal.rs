@@ -333,6 +333,22 @@ async fn logout(State(p): State<Shared>, h: HeaderMap) -> Result<Response, Statu
     }
     Err(StatusCode::FORBIDDEN)
 }
+
+// Keep the API and stored timestamps in seconds. Accept the old environment
+// variable for standalone deployments which have not switched to days yet.
+fn token_ttl_seconds(days: Option<&str>, legacy: Option<&str>) -> Result<i64> {
+    let seconds = match (days, legacy) {
+        (Some(value), _) => {
+            let days = value.parse::<u32>().context("invalid HS_TOKEN_TTL_DAYS")?;
+            i64::from(days) * 86_400
+        }
+        (None, Some(value)) => i64::from(value.parse::<u32>().context("invalid HS_TOKEN_TTL")?),
+        (None, None) => 90 * 86_400,
+    };
+    ensure!(seconds > 0, "token lifetime must be positive");
+    Ok(seconds)
+}
+
 pub async fn serve(db: Db, addr: &str, age: i64) -> Result<()> {
     let endpoint = setting("HS_BITBAKE_ENDPOINT")?;
     let url = url::Url::parse(&endpoint)?;
@@ -344,16 +360,14 @@ pub async fn serve(db: Db, addr: &str, age: i64) -> Result<()> {
             && !endpoint.chars().any(char::is_whitespace),
         "expected WSS endpoint"
     );
-    let ttl = std::env::var("HS_TOKEN_TTL")
-        .unwrap_or("86400".into())
-        .parse()?;
+    let ttl = token_ttl_seconds(
+        std::env::var("HS_TOKEN_TTL_DAYS").ok().as_deref(),
+        std::env::var("HS_TOKEN_TTL").ok().as_deref(),
+    )?;
     let period = std::env::var("HS_SYNC_PERIOD")
         .unwrap_or("60".into())
         .parse::<i64>()?;
-    ensure!(
-        (1..=604800).contains(&ttl) && period > 0 && period < age,
-        "invalid credential or sync lifetime"
-    );
+    ensure!(period > 0 && period < age, "invalid sync period");
     let p = Arc::new(Portal {
         db,
         id: Identity::new()?,
@@ -395,4 +409,20 @@ pub async fn serve(db: Db, addr: &str, age: i64) -> Result<()> {
         .with_graceful_shutdown(crate::shutdown())
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::token_ttl_seconds;
+
+    #[test]
+    fn token_lifetime_in_days() {
+        assert_eq!(token_ttl_seconds(None, None).unwrap(), 7_776_000);
+        assert_eq!(token_ttl_seconds(Some("100"), None).unwrap(), 8_640_000);
+        assert_eq!(token_ttl_seconds(None, Some("3600")).unwrap(), 3600);
+        assert_eq!(token_ttl_seconds(Some("1"), Some("3600")).unwrap(), 86_400);
+        for invalid in ["0", "-1", "1.5", "3mo", ""] {
+            assert!(token_ttl_seconds(Some(invalid), None).is_err());
+        }
+    }
 }

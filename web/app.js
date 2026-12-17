@@ -10,18 +10,24 @@ async function load() {
   const r = await fetch("/api/devices", {cache: "no-store"});
   if (r.status === 401) {
     clearSecret();
+    document.body.classList.add("signed-out");
     el("account").hidden = el("logout").hidden = true;
     el("welcome").hidden = false;
     return;
   }
-  if (!r.ok) throw Error("Device list unavailable.");
+  if (!r.ok) throw Error("Service unavailable. Please try again.");
   const data = await r.json();
   csrf = data.csrf;
+  document.body.classList.remove("signed-out");
   el("account").hidden = el("logout").hidden = false;
   el("welcome").hidden = true;
-  const hours = data.ttl / 3600;
-  const lifetime = hours === 1 ? "1 hour" : Number.isInteger(hours) ? hours + " hours" : Math.ceil(data.ttl / 60) + " minutes";
-  el("lifetime").textContent = "New passwords expire in " + lifetime + ".";
+  const unit = (n, text) => n + " " + text + (n === 1 ? "" : "s");
+  let lifetime;
+  if (data.ttl % 86400 === 0) lifetime = unit(data.ttl / 86400, "day");
+  else if (data.ttl % 3600 === 0) lifetime = unit(data.ttl / 3600, "hour");
+  else if (data.ttl % 60 === 0) lifetime = unit(data.ttl / 60, "minute");
+  else lifetime = unit(data.ttl, "second");
+  el("lifetime").textContent = "New and rotated tokens expire in " + lifetime + ".";
   el("devices").replaceChildren();
   el("all").hidden = !data.devices.length;
   if (!data.devices.length) el("devices").textContent = "No active credentials.";
@@ -35,13 +41,14 @@ async function load() {
     info.append(expiry);
     const actions = document.createElement("div");
     actions.className = "actions";
-    for (const name of ["Rotate", "Revoke"]) {
+    for (const [action, name] of [["rotate", "Rotate token"], ["revoke", "Revoke"]]) {
       const button = document.createElement("button");
       button.textContent = name;
-      if (name === "Revoke") button.className = "danger";
+      button.className = action === "rotate" ? "primary" : "danger";
       button.onclick = () => {
-        if (confirm(name + " the password for " + d.label + "? The current password will stop working.")) {
-          change({action: name.toLowerCase(), username: d.username});
+        const question = action === "rotate" ? "Rotate the token for " : "Revoke the token for ";
+        if (confirm(question + d.label + "? The current password will stop working immediately.")) {
+          change({action, username: d.username});
         }
       };
       actions.append(button);

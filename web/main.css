@@ -35,3 +35,9 @@ button,input,a{max-width:100%}
   .row{margin-bottom:16px}
   pre{font-size:13px;line-height:1.6}
 }
+
+.signed-out{min-height:100vh;min-height:100svh;display:grid;place-content:center;gap:24px;padding:24px}
+.signed-out header{height:auto;padding:0;border:0;font-size:24px}
+.signed-out main{padding:0;text-align:center}
+.signed-out .primary{min-width:200px}
+.signed-out #error:empty{display:none}

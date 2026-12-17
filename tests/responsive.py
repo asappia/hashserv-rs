@@ -18,6 +18,7 @@ def viewport(browser, width, height):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.on("dialog", lambda dialog: dialog.accept())
+    days = 100 if width == 768 else 90
     devices = []
     signed_in = False
     def route(r):
@@ -29,12 +30,14 @@ def viewport(browser, width, height):
             if not signed_in:
                 r.fulfill(status=401)
             elif r.request.method == "GET":
-                r.fulfill(json={"csrf":"fixture","devices":devices,"ttl":86400,"endpoint":endpoint})
+                r.fulfill(json={"csrf":"fixture","devices":devices,"ttl":days*86400,"endpoint":endpoint})
             else:
                 assert r.request.headers["x-csrf-token"] == "fixture"
                 data = json.loads(r.request.post_data)
                 if data["action"] == "create":
                     devices.append({"label":data["label"],"username":name,"expires":1893456000})
+                if data["action"] == "rotate":
+                    assert data["username"] == name
                 if data["action"] == "revoke":
                     devices.clear()
                     r.fulfill(json={"ok":True})
@@ -60,9 +63,12 @@ def viewport(browser, width, height):
     });""")
     page.goto(origin)
     expect(page.get_by_text("Sign in with SAML",exact=False)).to_be_visible()
+    assert " ".join(page.locator("body").inner_text().split()) == "# hashserv-rs Sign in with SAML"
+    expect(page.locator("#account")).to_be_hidden()
     check_layout("login")
     signed_in = True
     page.reload()
+    expect(page.locator("#lifetime")).to_contain_text(f"{days} days")
     page.get_by_label("Device name").fill("build-laptop")
     page.get_by_text("Create credential").click()
     expect(page.locator("#secret")).to_contain_text("create"*11)
@@ -72,7 +78,7 @@ def viewport(browser, width, height):
     assert page.evaluate("window.testClipboard") == f"machine {endpoint} login {name} password " + "create"*11
     page.get_by_text("I’ve saved it").click()
     expect(page.locator("#secret")).to_have_text("")
-    page.get_by_role("button", name="Rotate").click()
+    page.get_by_role("button", name="Rotate token", exact=True).click()
     expect(page.locator("#secret")).to_contain_text("rotate"*11)
     page.get_by_role("button", name="Revoke", exact=True).click()
     expect(page.locator(".device")).to_have_count(0)

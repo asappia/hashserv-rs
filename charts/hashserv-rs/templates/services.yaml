@@ -135,12 +135,17 @@ spec:
               value: {{ $.Values.reader.maxStaleness | quote }}
             {{- end }}
             {{- if $portal }}
+            {{- if not (regexMatch "^[1-9][0-9]*$" (toString $p.tokenTTLDays)) }}
+            {{- fail "portal.tokenTTLDays must be a positive whole number of days" }}
+            {{- end }}
+            - name: HS_TOKEN_TTL_DAYS
+              value: {{ $p.tokenTTLDays | quote }}
             {{- range $env, $key := dict "HS_OIDC_SECRET" "oidc-secret" "HS_GRAPH_SECRET" "graph-secret" }}
             - name: {{ $env }}
               valueFrom:
                 secretKeyRef: {name: {{ $p.existingSecret }}, key: {{ $key }}}
             {{- end }}
-            {{- range $env, $v := dict "HS_OIDC_ISSUER" $p.issuer "HS_OIDC_CLIENT" $p.clientId "HS_SAML_ALIAS" $p.samlAlias "HS_TENANT_ID" $p.tenantId "HS_GRAPH_CLIENT" $p.graphClientId "HS_READER_GROUP" $p.readerGroupId "HS_ENTERPRISE_APP" $p.enterpriseAppId "HS_SYNC_PERIOD" $p.syncPeriod "HS_TOKEN_TTL" $p.tokenTTL "HS_PORTAL_URL" $p.publicUrl "HS_BITBAKE_ENDPOINT" $p.bitbakeEndpoint }}
+            {{- range $env, $v := dict "HS_OIDC_ISSUER" $p.issuer "HS_OIDC_CLIENT" $p.clientId "HS_SAML_ALIAS" $p.samlAlias "HS_TENANT_ID" $p.tenantId "HS_GRAPH_CLIENT" $p.graphClientId "HS_READER_GROUP" $p.readerGroupId "HS_ENTERPRISE_APP" $p.enterpriseAppId "HS_SYNC_PERIOD" $p.syncPeriod "HS_PORTAL_URL" $p.publicUrl "HS_BITBAKE_ENDPOINT" $p.bitbakeEndpoint }}
             - name: {{ $env }}
               value: {{ required (printf "provide portal setting %s" $env) $v | quote }}
             {{- end }}

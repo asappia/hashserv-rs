@@ -28,7 +28,16 @@ A directory error blocks issuance and rotation. Existing credentials stop workin
 
 ## User flow and API
 
-Sign in, enter a device label and create a credential. The server fixes the role to @read and generates a unique username and a random 48-byte password. It stores only a keyed HMAC-SHA-256 verifier bound to that username. There are at most ten live devices per principal. The default lifetime is 24 hours. Rotation invalidates the previous verifier and retains the device name.
+Sign in, enter a device label and create a credential. The server fixes the role to @read and generates a unique username and a random 48-byte password. It stores only a keyed HMAC-SHA-256 verifier bound to that username. There are at most ten live devices per principal. The default lifetime is **90 days**. Select **Rotate token** next to a device to invalidate its previous token immediately. Rotation keeps the username, generates a new password and restarts the full lifetime. Replace that device’s entry in ~/.netrc.
+
+Set the lifetime in whole days. For example, use the following Helm override for 100 days.
+
+```yaml
+portal:
+  tokenTTLDays: 100
+```
+
+Each day is 24 hours from issuance. This setting affects only new and rotated tokens. Existing tokens keep their expiration date. Revocation and the directory checks above continue to apply throughout the lifetime. When upgrading, replace the old portal.tokenTTL value in seconds with portal.tokenTTLDays in days.
 
 Copy the line displayed by the portal into a private `~/.netrc` file. Use the exact same WSS address including port and path in local.conf. Replace a previous entry for that address when rotating. Never commit the password.
 
@@ -58,4 +67,4 @@ Send the session cookie and the X-CSRF-Token header on mutations. Credentials ar
 
 ## Runtime settings
 
-The Helm [values file](../charts/hashserv-rs/values.yaml) and [example](portal-values.yaml) map to HS_PORTAL_URL, HS_BITBAKE_ENDPOINT, HS_OIDC_ISSUER, HS_OIDC_CLIENT, HS_OIDC_SECRET, HS_SAML_ALIAS, HS_TENANT_ID, HS_ENTERPRISE_APP, HS_READER_GROUP, HS_GRAPH_CLIENT, HS_GRAPH_SECRET, HS_DEVICE_KEY, HS_TOKEN_TTL, HS_MAX_STALENESS and HS_SYNC_PERIOD. Durations are in seconds. Only debug builds support the explicitly configured loopback identity fixture used by the tests.
+The Helm [values file](../charts/hashserv-rs/values.yaml) and [example](portal-values.yaml) map to HS_PORTAL_URL, HS_BITBAKE_ENDPOINT, HS_OIDC_ISSUER, HS_OIDC_CLIENT, HS_OIDC_SECRET, HS_SAML_ALIAS, HS_TENANT_ID, HS_ENTERPRISE_APP, HS_READER_GROUP, HS_GRAPH_CLIENT, HS_GRAPH_SECRET, HS_DEVICE_KEY, HS_TOKEN_TTL_DAYS, HS_MAX_STALENESS and HS_SYNC_PERIOD. The last two settings use seconds. For standalone deployments, HS_TOKEN_TTL_DAYS takes precedence over the legacy HS_TOKEN_TTL in seconds. Only debug builds support the explicitly configured loopback identity fixture used by the tests.
