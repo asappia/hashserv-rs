@@ -33,7 +33,7 @@ servers: null
 # Compatibility settings for the default pair.
 writer:
   replicas: 1
-  # Supply admin-user and admin-password only during bootstrap.
+  # Optional first-install Job only; remove this reference and Secret afterwards.
   bootstrapSecret: ""
 reader:
   replicas: 1

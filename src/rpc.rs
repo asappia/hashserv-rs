@@ -10,7 +10,8 @@ use crate::{auth::User, field, valid, App, Wire};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
-    sync::atomic::Ordering,
+    collections::{HashMap, HashSet},
+    sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -66,9 +67,65 @@ async fn upstream(app: &App, op: &str, d: &Value) -> Result<Value> {
     .await?
 }
 
+// Limit the queued + executing work attributable to any one identity.
+const BACKFILLS_PER_ACCOUNT: usize = 512;
+const BACKFILLS_GLOBAL: usize = 4096;
+
+#[derive(Default)]
+pub struct Backfills {
+    keys: HashSet<(String, String)>,
+    accounts: HashMap<String, usize>,
+}
+
+// Keep admission until the work is completed or discarded, including send errors.
+pub struct BackfillTicket {
+    state: Arc<Mutex<Backfills>>,
+    key: (String, String),
+    account: String,
+}
+impl Drop for BackfillTicket {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap();
+        state.keys.remove(&self.key);
+        if let Some(n) = state.accounts.get_mut(&self.account) {
+            *n -= 1;
+            if *n == 0 {
+                state.accounts.remove(&self.account);
+            }
+        }
+    }
+}
+fn admit_backfill(
+    state: &Arc<Mutex<Backfills>>,
+    account: &str,
+    key: (String, String),
+) -> Result<Option<BackfillTicket>> {
+    let mut pending = state.lock().unwrap();
+    if pending.keys.contains(&key) {
+        return Ok(None);
+    }
+    ensure!(pending.keys.len() < BACKFILLS_GLOBAL, "upstream backfill busy");
+    ensure!(
+        pending.accounts.get(account).copied().unwrap_or(0) < BACKFILLS_PER_ACCOUNT,
+        "account backfill limit reached"
+    );
+    pending.keys.insert(key.clone());
+    *pending.accounts.entry(account.to_owned()).or_default() += 1;
+    Ok(Some(BackfillTicket { state: state.clone(), key, account: account.to_owned() }))
+}
+
+fn enqueue_backfill(app: &App, user: &User, data: Value) -> Result<()> {
+    let key = (field(&data, "method")?.to_owned(), field(&data, "taskhash")?.to_owned());
+    let account = user.account().unwrap_or_else(|| "anonymous".into());
+    if let Some(ticket) = admit_backfill(&app.backfills, &account, key)? {
+        app.queue.try_send(Work::Fetch(data, ticket)).map_err(|_| anyhow::anyhow!("upstream backfill busy"))?;
+    }
+    Ok(())
+}
+
 /// Ordered work items for asynchronous upstream caching.
 pub enum Work {
-    Fetch(Value),
+    Fetch(Value, BackfillTicket),
     Drain(oneshot::Sender<bool>),
 }
 /// Fetch full records and signal waiting clients when earlier requests have drained.
@@ -81,8 +138,13 @@ pub async fn backfill(app: std::sync::Weak<App>, mut rx: mpsc::Receiver<Work>) {
                 let _ = done.send(success);
                 success = true;
             }
-            Work::Fetch(v) => {
+            Work::Fetch(v, _ticket) => {
                 let result: Result<()> = async {
+                    let m = field(&v, "method")?;
+                    let t = field(&v, "taskhash")?;
+                    if !app.db.full(m, t, false, true).await?.is_null() {
+                        return Ok(());
+                    }
                     let mut q = v.clone();
                     q["all"] = json!(true);
                     let full = upstream(&app, "get", &q).await?;
@@ -222,6 +284,23 @@ fn split(line: &str) -> Result<(&str, &str)> {
     ensure!(fields.next().is_none(), "invalid query");
     Ok((m, t))
 }
+// Canonicalize the protocol item before local lookup or crossing a transport
+// boundary. A WebSocket message is not necessarily a single native line.
+fn stream_item(op: &str, line: &str) -> Result<String> {
+    ensure!(!line.contains(['\r', '\n']), "invalid stream delimiter");
+    match op {
+        "exists-stream" => {
+            valid(&json!({"unihash":line}))?;
+            Ok(line.to_owned())
+        }
+        "get-stream" => {
+            let (m, t) = split(line)?;
+            ensure!(!m.chars().any(char::is_control) && !t.chars().any(char::is_control), "invalid stream item");
+            Ok(format!("{m} {t}"))
+        }
+        _ => Ok(line.to_owned()),
+    }
+}
 async fn stream(app: &App, user: &User, w: &mut Wire, op: &str) -> Result<()> {
     user.require(
         app,
@@ -244,7 +323,7 @@ async fn stream(app: &App, user: &User, w: &mut Wire, op: &str) -> Result<()> {
                 break;
             }
             ensure!(line.len() <= 65536, "query too large");
-            batch.push(line);
+            batch.push(stream_item(op, &line)?);
             if !remote || batch.len() >= 128 {
                 break;
             }
@@ -275,24 +354,36 @@ async fn stream(app: &App, user: &User, w: &mut Wire, op: &str) -> Result<()> {
                 let mut up = Wire::connect(&app.opt).await?;
                 up.write(&json!({(op):null})).await?;
                 ensure!(up.read().await? == "ok", "upstream refused stream");
-                for (s, r) in batch.iter().zip(&results) {
+                // Send each normalized miss once; restore one reply per input
+                // in its original order, even when callers repeat a key.
+                let mut positions: HashMap<&str, usize> = HashMap::new();
+                let mut misses: Vec<(&str, Vec<usize>)> = Vec::new();
+                for (i, (s, r)) in batch.iter().zip(&results).enumerate() {
                     if r.is_none() {
-                        up.send(s).await?;
+                        if let Some(&group) = positions.get(s.as_str()) {
+                            misses[group].1.push(i);
+                        } else {
+                            positions.insert(s.as_str(), misses.len());
+                            misses.push((s.as_str(), vec![i]));
+                            up.send(s).await?;
+                        }
                     }
                 }
                 up.send("END").await?;
-                for (s, r) in batch.iter().zip(&mut results) {
-                    if r.is_some() {
-                        continue;
-                    }
+                for (s, indices) in misses {
                     let value = up.recv().await?;
                     if op == "get-stream" && !value.is_empty() {
                         let (m, t) = split(s)?;
                         let data = row(m, t, &value);
                         valid(&data)?;
-                        app.queue.send(Work::Fetch(data)).await?;
+                        enqueue_backfill(app, user, data)?;
                     }
-                    *r = Some(value);
+                    if op == "exists-stream" {
+                        ensure!(matches!(value.as_str(), "true" | "false"), "invalid upstream exists reply");
+                    }
+                    for i in indices {
+                        results[i] = Some(value.clone());
+                    }
                 }
                 ensure!(up.recv().await? == "ok", "upstream stream failed");
                 Ok::<(), anyhow::Error>(())
@@ -469,3 +560,40 @@ async fn execute(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod security_regressions {
+    use super::*;
+
+    #[test]
+    fn stream_items_cannot_cross_line_boundaries() -> Result<()> {
+        let hash = "a".repeat(64);
+        assert_eq!(stream_item("exists-stream", &hash)?, hash);
+        assert_eq!(stream_item("get-stream", "method   task")?, "method task");
+        for item in ["x\ny", "x\ry", "END\n", "{\"chunk-stream\":null}", ""] {
+            assert!(stream_item("exists-stream", item).is_err());
+        }
+        assert!(stream_item("get-stream", "method\ntask").is_err());
+        assert!(stream_item("get-stream", "method task extra").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn single_flight_and_per_account_admission_release() -> Result<()> {
+        let state = Arc::new(Mutex::new(Backfills::default()));
+        let key = ("method".to_owned(), "task".to_owned());
+        let first = admit_backfill(&state, "alice", key.clone())?.unwrap();
+        assert!(admit_backfill(&state, "bob", key.clone())?.is_none());
+        let mut tickets = vec![];
+        for i in 1..BACKFILLS_PER_ACCOUNT {
+            tickets.push(admit_backfill(&state, "alice", ("method".into(), i.to_string()))?.unwrap());
+        }
+        assert!(admit_backfill(&state, "alice", ("method".into(), "extra".into())).is_err());
+        assert!(admit_backfill(&state, "bob", ("method".into(), "extra".into()))?.is_some());
+        drop(first);
+        assert!(admit_backfill(&state, "alice", key)?.is_some());
+        drop(tickets);
+        assert!(state.lock().unwrap().keys.is_empty());
+        Ok(())
+    }
+}

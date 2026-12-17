@@ -148,8 +148,11 @@ struct Options {
     tls_cert: Option<String>,
     #[arg(long)]
     tls_key: Option<String>,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "bootstrap_only")]
     migrate_only: bool,
+    /// Provision the first native administrator and exit; never reset credentials.
+    #[arg(long, requires = "admin_user", conflicts_with_all = ["portal_bind", "read_only", "managed_only"])]
+    bootstrap_only: bool,
     #[arg(long, env = "HS_PORTAL_BIND")]
     portal_bind: Option<String>,
     #[arg(long)]
@@ -180,6 +183,7 @@ struct App {
     admission: Arc<limits::Admission>,
     inflight: Arc<Semaphore>,
     queue: tokio::sync::mpsc::Sender<rpc::Work>,
+    backfills: Arc<Mutex<rpc::Backfills>>,
 }
 impl App {
     fn new(db: db::Db, opt: Options, anon: Vec<String>, key: Vec<u8>) -> Result<Arc<Self>> {
@@ -215,6 +219,7 @@ impl App {
             key,
             slots,
             queue,
+            backfills: Arc::default(),
             stats: Mutex::default(),
             requests: AtomicU64::new(0),
             errors: AtomicU64::new(0),
@@ -626,11 +631,15 @@ async fn run(opt: Options) -> Result<()> {
         }
         return portal::serve(db, addr, opt.max_staleness, opt.private_stats, proxies).await;
     }
+    // Migration must never consume or restore administrator credentials.
+    if opt.migrate_only {
+        return Ok(());
+    }
     let app = App::new(db, opt, anon, key)?;
     if let (Some(n), Some(p)) = (&app.opt.admin_user, &app.opt.admin_password) {
         auth::bootstrap(&app, n, p).await?;
     }
-    if app.opt.migrate_only {
+    if app.opt.bootstrap_only {
         return Ok(());
     }
     if let Some(addr) = &app.opt.metrics_bind {

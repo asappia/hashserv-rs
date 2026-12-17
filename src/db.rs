@@ -129,6 +129,14 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
         }
+        // Existing databases may already have revoked/deleted administrators.
+        // Never reopen bootstrap on upgrade, even when the users table is empty.
+        let users_table = if self.pg {
+            "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='users'"
+        } else {
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'"
+        };
+        let existing = sqlx::query(users_table).fetch_optional(&mut *tx).await?.is_some();
         for (table,fields) in [
             ("unihashes_v3","method TEXT NOT NULL, taskhash TEXT NOT NULL, unihash TEXT NOT NULL, gc_mark TEXT NOT NULL, UNIQUE(method,taskhash)"),
             ("outhashes_v2",r#"method TEXT NOT NULL, taskhash TEXT NOT NULL, outhash TEXT NOT NULL, created TIMESTAMP, owner TEXT, "PN" TEXT, "PV" TEXT, "PR" TEXT, task TEXT, outhash_siginfo TEXT, UNIQUE(method,taskhash,outhash)"#),
@@ -154,6 +162,9 @@ impl Db {
         ] {
             sqlx::query(sql).execute(&mut *tx).await?;
         }
+        sqlx::query("INSERT INTO config(name,value) VALUES('hs-native-bootstrap',$1) ON CONFLICT(name) DO NOTHING")
+            .bind(if existing { "consumed" } else { "pending" })
+            .execute(&mut *tx).await?;
         let old = if self.pg {
             "SELECT 1 FROM information_schema.tables WHERE table_schema=current_schema() AND table_name='unihashes_v2'"
         } else {

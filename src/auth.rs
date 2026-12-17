@@ -387,14 +387,23 @@ impl User {
         Ok(result)
     }
 }
-/// Create or reset a native administrator using the supplied password.
+/// Consume the database's first-account provisioning opportunity exactly once.
 pub async fn bootstrap(app: &App, name: &str, secret: &str) -> Result<()> {
     ensure!(
         !secret.is_empty() && !name.is_empty() && name.len() <= 1024 && !app.opt.read_only,
         "invalid bootstrap configuration"
     );
-    sqlx::query("INSERT INTO users(username,permissions,token) VALUES($1,'@all',$2) ON CONFLICT(username) DO UPDATE SET permissions='@all',token=excluded.token")
-        .bind(name).bind(native_hash(secret)).execute(&app.db.pool).await?;
+    ensure!(!app.opt.mixed_auth || !name.starts_with("dev-"), "reserved device namespace");
+    let mut tx = app.db.pool.begin().await?;
+    // This conditional write serializes competing bootstraps on both databases.
+    // The marker and account creation commit together, or neither does.
+    let claimed = sqlx::query("UPDATE config SET value='consumed' WHERE name='hs-native-bootstrap' AND value='pending'")
+        .execute(&mut *tx).await?.rows_affected();
+    if claimed == 1 {
+        sqlx::query("INSERT INTO users(username,permissions,token) SELECT $1,'@all',$2 WHERE NOT EXISTS (SELECT 1 FROM users) ON CONFLICT(username) DO NOTHING")
+            .bind(name).bind(native_hash(secret)).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 #[cfg(test)]
