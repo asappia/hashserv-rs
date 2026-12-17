@@ -146,8 +146,12 @@ fn tls(opt: &Options) -> Result<TlsAcceptor> {
         opt.tls_key.as_ref().context("missing key")?,
     )?))?
     .context("invalid TLS key")?;
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .context("TLS provider not installed")?
+        .clone();
     Ok(TlsAcceptor::from(Arc::new(
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(certs, key)?,
     )))
@@ -276,7 +280,9 @@ async fn shutdown() {
 }
 #[tokio::main]
 async fn main() -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("TLS provider already installed"))?;
     let opt = Options::parse();
     let anon = auth::parse_perms(
         opt.anon_perms
@@ -358,3 +364,6 @@ async fn main() -> Result<()> {
     }
     listen(app).await
 }
+
+#[cfg(test)]
+mod tests;

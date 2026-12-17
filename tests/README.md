@@ -4,7 +4,8 @@ The workflow in [.github/workflows/ci.yml](../.github/workflows/ci.yml) is the e
 
 | Test | What it checks |
 |---|---|
-| cargo test --locked --all-targets | Rust reference hash selection, validation and device verifier separation |
+| cargo test --locked --workspace --all-targets --all-features | Unit tests for the model, credentials, login, device requests, CLI validation, RPC statistics and wire protocol, plus integration tests in equivalence.rs |
+| [unit-coverage.sh](unit-coverage.sh) | Line, function and region coverage of production Rust source when only library and binary unit tests run |
 | [upstream.py](upstream.py) | 155 upstream test instances across TCP, Unix, long socket paths, WS and bitbake-hashclient. Covers the 400-request latency proxy, upstream restart and loss, stream ordering, auth and GC |
 | [build.py](build.py) | Three BitBake runqueue cases with the original TestEquivHash signature handler, local sample recipes, forced rebuilds and setscene. Requires actual rows in the Rust database |
 | [protocol.py](protocol.py) | IPv4, IPv6, optional response headers, invalid greeting, chunk boundaries, Unicode metadata, repeated mode transitions and stats |
@@ -17,3 +18,19 @@ The workflow in [.github/workflows/ci.yml](../.github/workflows/ci.yml) is the e
 The upstream launcher redirects start and stop operations to Rust processes, supplies the missing bb import and binds the stress helper to the upstream client factory. The Python multiprocessing pre-start hook has no Rust analogue. The 100-thread stress test runs on TCP only. The CLI stress case is independent. The runqueue adapter changes BB_HASHSERVE to the disposable Rust listener and sets network flags only on synthetic fixture tasks so they can contact the server on hosted runners. It keeps the upstream task-list assertions.
 
 CI uses real clients, sockets, database engines and Kubernetes. Local identity fixtures exercise the OIDC, SCIM and policy interfaces. Before a production change, use the real SSO and access services, certificates and group policy, and run clean and incremental builds of the actual Yocto image. Benchmark against representative traffic and test backup restore with a production-sized copy. [Acceptance.md](../compat/Acceptance.md) is the broader staging checklist.
+
+## Rust checks and unit coverage
+
+Run the same checks as CI from the repository root.
+
+```sh
+rustup component add rustfmt clippy llvm-tools-preview
+cargo fmt --all -- --check
+cargo test --locked --workspace --all-targets --all-features
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+bash tests/unit-coverage.sh
+```
+
+The coverage script requires Bash and jq. It instruments workspace crates, runs only the library and binary unit-test harnesses and merges their LLVM profiles. The denominator includes production code in src, including modules that receive no hits. Keep unit tests in separate tests.rs files so their own assertions stay out of the counts.
+
+The CI job summary shows per-file totals. Download the unit-coverage artifact or open target/unit-coverage/html/index.html locally for the line-by-line report. The artifact also contains report.txt and summary.json. These figures exclude the five integration tests in tests/equivalence.rs, the Python suites, upstream BitBake and the browser and cluster tests. Stable line and region counts do not measure branch coverage.

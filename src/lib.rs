@@ -128,3 +128,7 @@ impl Store {
         Ok(winner)
     }
 }
+
+#[cfg(test)]
+#[path = "model/tests.rs"]
+mod tests;
