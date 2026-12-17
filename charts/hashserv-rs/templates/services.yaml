@@ -148,6 +148,20 @@ spec:
             {{- end }}
           env:
             {{- include "hs.database" (dict "root" $ "role" $role) | nindent 12 }}
+            {{- $l := $.Values.limits }}
+            {{- $settings := dict "MAX_CONNECTIONS" $l.maxConnections "PENDING_PER_IP" $l.pendingPerIp "LOGIN_SECONDS" $l.loginSeconds "INFLIGHT_BYTES" $l.inflightBytes "REPORT_BYTES" $l.reportBytes "WRITER_BYTES" $l.writerBytes "WRITER_ROWS" $l.writerRows "TOTAL_BYTES" $l.totalBytes "TOTAL_ROWS" $l.totalRows }}
+            {{- range $key, $value := $settings }}
+            {{- if or (le (int64 $value) 0) (ne (float64 (int64 $value)) (float64 $value)) }}{{ fail (printf "%s must be a positive integer" $key) }}{{ end }}
+            - name: HS_{{ $key }}
+              value: {{ int64 $value | quote }}
+            {{- end }}
+            - name: HS_PRIVATE_STATS
+              value: {{ $l.privateStats | quote }}
+            {{- if $portal }}
+            {{- if not (kindIs "slice" $p.trustedProxyIPs) }}{{ fail "portal.trustedProxyIPs must be a list of IP addresses" }}{{ end }}
+            - name: HS_TRUSTED_PROXY_IPS
+              value: {{ $p.trustedProxyIPs | toJson | quote }}
+            {{- end }}
             {{- if or $portal (ne $auth "native") }}
             - name: HS_DEVICE_KEY
               valueFrom:

@@ -36,7 +36,21 @@ reader:
   replicas: 1
   managedOnly: false
   maxStaleness: 180
+# Per-process traffic limits and database-wide writer policy.
+limits:
+  maxConnections: 512
+  pendingPerIp: 16
+  loginSeconds: 15
+  inflightBytes: 50331648
+  reportBytes: 1048576
+  writerBytes: 1073741824
+  writerRows: 1000000
+  totalBytes: 5368709120
+  totalRows: 5000000
+  privateStats: false
 portal:
+  # Exact proxy addresses allowed to overwrite X-Real-IP on login.
+  trustedProxyIPs: []
   enabled: false
   existingSecret: hashserv-identity
   syncPeriod: 60

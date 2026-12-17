@@ -179,6 +179,9 @@ jobs:
       - name: Portal login, WSS, SSO revocation and token isolation
         if: matrix.suite == 'database'
         run: python3 tests/portal.py
+      - name: Shared storage quota and rollback across replicas
+        if: matrix.suite == 'database'
+        run: python3 tests/quotas.py
       - name: Compare clients and test WSS
         if: matrix.suite == 'clients'
         run: |

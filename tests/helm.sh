@@ -6,7 +6,8 @@ helm lint --strict "$chart"
 helm template demo "$chart" > /tmp/internal.yaml
 helm template demo "$chart" --set postgresql.mode=external,postgresql.external.host=pg.example.org,postgresql.external.caSecret=db-root > /tmp/external.yaml
 helm template demo "$chart" -f deploy/portal-values.yaml > /tmp/portal.yaml
-helm template demo "$chart" -f deploy/portal-values.yaml --set portal.tokenTTLDays=100 > /tmp/portal100.yaml
+helm template demo "$chart" -f deploy/portal-values.yaml --set portal.tokenTTLDays=100,limits.writerRows=9,limits.privateStats=true --set-json 'portal.trustedProxyIPs=["192.0.2.1"]' > /tmp/portal100.yaml
+if helm template bad "$chart" --set limits.writerRows=0 >/dev/null 2>&1; then exit 1; fi
 if helm template bad "$chart" -f deploy/portal-values.yaml --set portal.tokenTTLDays=0 >/dev/null 2>&1; then exit 1; fi
 if helm template bad "$chart" -f deploy/portal-values.yaml --set portal.adminSubjects=admin >/dev/null 2>&1; then exit 1; fi
 helm template demo "$chart" -f deploy/single-values.yaml > /tmp/single.yaml
