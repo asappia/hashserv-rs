@@ -1,0 +1,82 @@
+name: BitBake performance comparison
+on:
+  workflow_dispatch:
+  push:
+    branches-ignore: [main]
+    paths:
+      - .github/workflows/benchmark.yml
+      - tests/benchmark.py
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: integration
+        ports: [5432:5432]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 3s --health-timeout 3s --health-retries 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: openembedded/bitbake
+          ref: 7f7ae8cd58993a389adbd130b07ea5de8415d2f9
+          path: upstream
+          persist-credentials: false
+      - name: Pull public release anonymously and verify the manifest
+        env:
+          IMAGE: ghcr.io/asappia/hashserv-rs
+          VERSION: 1.0.1
+          DIGEST: sha256:d50d62f78ece1df31ba1750a94e81f7a6907cee6f59f66be054120c4d011ee8e
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$(mktemp -d)"
+          docker pull "$IMAGE:$VERSION"
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:$VERSION" | grep -Fx "$IMAGE@$DIGEST"
+          test "$(docker run --rm --read-only --network none "$IMAGE@$DIGEST" --version)" = "hashserv-rs $VERSION"
+          # Both servers run on the host with identical loopback networking.
+          cid=$(docker create "$IMAGE@$DIGEST")
+          trap 'docker rm "$cid" >/dev/null' EXIT
+          docker cp "$cid:/usr/local/bin/hashserv-rs" "$RUNNER_TEMP/hashserv-rs"
+          echo "RUST_SERVER=$RUNNER_TEMP/hashserv-rs" >> "$GITHUB_ENV"
+      - name: Compare warmed BitBake clients on copies of the same data
+        env:
+          PGHOST: 127.0.0.1
+          PGUSER: postgres
+          PGPASSWORD: integration
+        run: |
+          set -euo pipefail
+          python3 -m venv .venv
+          source .venv/bin/activate
+          pip install websockets==15.0.1 requests "sqlalchemy[asyncio]>=2,<3" asyncpg
+          export PYTHONPATH="$PWD/upstream/lib"
+          mkdir -p target/benchmark
+          {
+            git rev-parse HEAD
+            git -C upstream rev-parse HEAD
+            python -V
+            pip freeze
+            "$RUST_SERVER" --version
+            lscpu
+            psql -d postgres -Atc 'SELECT version()'
+            python -c 'import sqlite3; print(sqlite3.sqlite_version)'
+          } > target/benchmark/environment.txt
+          python -u tests/benchmark.py --postgres
+          cat target/benchmark/postgres.md >> "$GITHUB_STEP_SUMMARY"
+          python -u tests/benchmark.py
+          cat target/benchmark/sqlite.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bitbake-performance
+          path: target/benchmark
+          if-no-files-found: warn
+          retention-days: 30

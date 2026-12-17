@@ -39,3 +39,45 @@ The coverage script requires Bash and jq. It instruments workspace crates, runs 
 The Rust module tests use an isolated in-memory SQLite database per fixture. They exercise the real migrations, transactions, token and role checks, and HTTP handlers. Local test servers stand in for the identity provider, policy service, SCIM directory and BitBake upstream. The login tests generate an ephemeral RSA key per test process. No external account, credentials or running database is required.
 
 CI uploads the report before checking the 80% minimum for total Rust line coverage. The CI job summary shows per-file totals. Download the unit-coverage artifact or open target/unit-coverage/html/index.html locally for the line-by-line report. The artifact also contains report.txt and summary.json. These figures exclude the five integration tests in tests/equivalence.rs, the Python suites, upstream BitBake and the browser and cluster tests. Stable line and region counts do not measure branch coverage.
+
+## Release benchmark
+
+[BitBake performance comparison](../.github/workflows/benchmark.yml) compares
+the published hashserv-rs 1.0.1 binary with the upstream BitBake 2.20.0 Python
+server. The job pulls from GHCR without credentials and checks the release
+digest. Both processes run directly on one Linux runner with the same TCP
+loopback, PostgreSQL instance and unmodified Python client. The benchmark
+can be run manually from Actions once on the default branch. It also runs
+on branch pushes that change the workflow or benchmark. It has no write
+permissions and never promotes a build.
+
+For a local SQLite run, set PYTHONPATH to the pinned BitBake lib directory,
+use the Python dependencies from the workflow and run the following command.
+
+```sh
+RUST_SERVER=target/release/hashserv-rs python3 tests/benchmark.py
+```
+
+Use `--postgres` only in the disposable CI environment. It creates and
+drops temporary databases in the job's loopback PostgreSQL cluster.
+Each server starts from a separate copy of the same Python-created
+database with 2,048 mappings. Native clients have read and report permissions.
+Each client uses its own process and persistent connection. A barrier after
+warmup excludes startup, login, migration and data preparation. Four paired
+trials alternate which server runs first. Each trial measures the following
+fixed total work at one and eight concurrent clients.
+
+| Case | Work per concurrency level |
+|---|---|
+| hit, miss | 2,048 single lookups each, all present or all absent |
+| batch | 128 calls of 64 keys, 75% present, 8,192 keys total |
+| report | 512 distinct new mappings, followed by untimed readback |
+
+Every response is checked. A mismatch fails the job. Throughput divides
+completed keys or reports by elapsed wall time across clients. Batch latency
+measures the entire call. The summary compares medians across runs and the
+artifact contains individual runs with p50, p95, p99 and environment details.
+These are warm, small-dataset client measurements including database and
+protocol costs. SQLite uses each server's own durability defaults. Runner
+load, real network latency, TLS, different datasets and Yocto cache hits
+can change the ratios. Timing alone never fails the compatibility suite.
