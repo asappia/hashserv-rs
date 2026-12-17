@@ -53,6 +53,12 @@ Use `--help` for supported flags. The upstream-compatible environment includes `
 
 Bind a Unix socket, a TCP endpoint, `ws://` or `wss://`. Native WSS takes `--tls-cert chain.pem --tls-key key.pem`. Plain TCP and WS transmit credentials in cleartext. Use TLS or an isolated encrypted network. A read-write instance can fetch missing results from `--upstream`, including a WSS endpoint authenticated with `HASHSERVER_UPSTREAM_USER` and `HASHSERVER_UPSTREAM_TOKEN`. Streaming misses are forwarded in order. A bounded worker backfills metadata. The reader never backfills.
 
+## Already running Python bitbake-hashserv?
+
+For stock BitBake clients, this is a **drop-in server replacement** when you preserve the endpoint, protocol, permissions and native credentials. On the server, pause writes, back up the database, run `hashserv-rs --migrate-only` once and verify existing mappings before reopening traffic. The default anonymous policy changes to `@none`. Leave administrator bootstrap settings empty to preserve credentials.
+
+[Follow the Python-to-Rust migration guide](docs/guide/migration.md) for SQLite, PostgreSQL, Helm, access checks and rollback. With `BB_HASHSERVE = "auto"`, BitBake still runs its own local server.
+
 ## Upgrading to 1.0.1
 
 Read the [resource limits and migration notes](docs/guide/security.md) before switching writers. The release introduces two accounting tables, per-process login and receive limits, and configurable quotas shared by all writers. The BitBake service still accepts OEHASHEQUIV 1.1 with the existing client credentials.

@@ -1,5 +1,7 @@
 # Run a local hash server
 
+If you already have a database or a running Python server, start with [Replace an existing Python Hashserv](migration.md).
+
 This example runs one process with SQLite on the loopback interface. Use a private test machine. Anyone who can reach this listener can read and report mappings.
 
 ## Build and start

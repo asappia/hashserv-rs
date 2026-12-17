@@ -1,5 +1,7 @@
 # Security and upgrades
 
+For a first switch from BitBake's Python server, follow the [migration guide](migration.md) for database preparation, access policy and verification.
+
 ## Moving to 1.0.1
 
 1. Back up the database, check free space and pause all writers, including upstream caches. Retain the previous image and configuration for rollback.

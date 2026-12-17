@@ -74,6 +74,8 @@ The initial writer init container migrates the database and grants table access.
 
 ## External PostgreSQL
 
+**Replacing an existing Python service?** Follow the [migration guide](https://asappia.github.io/hashserv-rs/migration/) before starting any pods. To keep native administrator credentials, leave bootstrapSecret empty on every writer and remove any existing bootstrap override. The example below assumes an existing native Hashserv account.
+
 Start with [external-values.yaml](external-values.yaml) and configure the host, port, database name and login roles. The default is certificate and hostname verification. Set `postgresql.external.caSecret` for a private CA. Supply passwords as separate Secret keys. External mode creates no PostgreSQL Service, StatefulSet, database accounts or PVC.
 
 Use a dedicated empty database or a restored copy. Give the writer ownership of the BitBake tables and permission to create objects in the public schema. Provision the reader and portal logins with no inherited writer privileges. Set the reader's default_transaction_read_only to on. For new installs and upgrades, before starting traffic initialize the schema using the writer connection in `HASHSERVER_DB`, then apply [grants.sql](grants.sql) with the object owner. The file uses the default role names. Substitute your actual database roles if you changed them. For native and mixed readers also grant SELECT on users. The managed reader does not require access to that table.
@@ -83,10 +85,10 @@ target/release/hashserv-rs --migrate-only
 psql -v ON_ERROR_STOP=1 -f deploy/grants.sql
 helm upgrade --install hs charts/hashserv-rs -n hashserv \
   -f deploy/external-values.yaml --set image.repository="$IMAGE_REPO" \
-  --set writer.bootstrapSecret=hashserv-bootstrap --wait --timeout 5m
+  --set-string writer.bootstrapSecret="" --wait --timeout 5m
 ```
 
-Use libpq environment settings or a service definition for psql. The Rust process reads HASHSERVER_DB and optional HASHSERVER_DB_USERNAME and HASHSERVER_DB_PASSWORD. External mode can use a separate database cluster or a database managed by another release. Switching modes changes the connection destination. It does not copy existing data.
+For a fresh database only, supply the optional hashserv-bootstrap Secret through `writer.bootstrapSecret` during initial provisioning. Use libpq environment settings or a service definition for psql. The Rust process reads HASHSERVER_DB and optional HASHSERVER_DB_USERNAME and HASHSERVER_DB_PASSWORD. External mode can use a separate database cluster or a database managed by another release. Switching modes changes the connection destination. It does not copy existing data.
 
 ## Personal publishing example
 
