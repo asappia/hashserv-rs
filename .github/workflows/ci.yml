@@ -35,11 +35,14 @@ jobs:
             target
           key: cargo-linux-${{ hashFiles('Cargo.lock') }}-v2
           restore-keys: cargo-linux-
-      - name: Check and compile
-        run: |
-          cargo fmt --all -- --check
-          cargo test --locked --quiet --all-targets
-          cargo build --locked --quiet --bins --example loopback
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Run Rust unit and integration tests
+        run: cargo test --locked --workspace --all-targets --all-features
+      - name: Run Clippy and reject warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Build integration test binaries
+        run: cargo build --locked --quiet --bins --example loopback
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-executables
