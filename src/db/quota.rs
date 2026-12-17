@@ -5,8 +5,8 @@
 use super::{Tx, O};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
-use sqlx::Row;
 use sha2::{Digest, Sha256};
+use sqlx::Row;
 
 #[derive(Clone)]
 pub(super) struct Quota {
