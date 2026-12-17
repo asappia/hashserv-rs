@@ -118,6 +118,26 @@ struct App {
     slots: Arc<Semaphore>,
     queue: tokio::sync::mpsc::Sender<rpc::Work>,
 }
+impl App {
+    fn new(db: db::Db, opt: Options, anon: Vec<String>, key: Vec<u8>) -> Arc<Self> {
+        let slots = Arc::new(Semaphore::new(opt.max_connections));
+        let (queue, rx) = tokio::sync::mpsc::channel(8192);
+        let app = Arc::new(App {
+            db,
+            opt,
+            anon,
+            key,
+            slots,
+            queue,
+            stats: Mutex::default(),
+            requests: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+        });
+        tokio::spawn(rpc::backfill(Arc::downgrade(&app), rx));
+        app
+    }
+}
+
 fn field<'a>(d: &'a Value, k: &str) -> Result<&'a str> {
     d[k].as_str()
         .with_context(|| format!("missing string field {k}"))
@@ -283,7 +303,10 @@ async fn main() -> Result<()> {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("TLS provider already installed"))?;
-    let opt = Options::parse();
+    run(Options::parse()).await
+}
+
+async fn run(opt: Options) -> Result<()> {
     let anon = auth::parse_perms(
         opt.anon_perms
             .split(',')
@@ -339,20 +362,7 @@ async fn main() -> Result<()> {
         );
         return portal::serve(db, addr, opt.max_staleness).await;
     }
-    let slots = Arc::new(Semaphore::new(opt.max_connections));
-    let (queue, rx) = tokio::sync::mpsc::channel(8192);
-    let app = Arc::new(App {
-        db,
-        opt,
-        anon,
-        key,
-        slots,
-        queue,
-        stats: Mutex::default(),
-        requests: AtomicU64::new(0),
-        errors: AtomicU64::new(0),
-    });
-    tokio::spawn(rpc::backfill(Arc::downgrade(&app), rx));
+    let app = App::new(db, opt, anon, key);
     if let (Some(n), Some(p)) = (&app.opt.admin_user, &app.opt.admin_password) {
         auth::bootstrap(&app, n, p).await?;
     }

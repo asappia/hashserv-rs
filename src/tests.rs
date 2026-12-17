@@ -40,3 +40,41 @@ fn incompatible_server_options_are_rejected() {
     let opt = Options::try_parse_from(["server", "--managed-only", "--read-only"]).unwrap();
     assert!(opt.read_only && opt.managed_only);
 }
+
+pub(crate) async fn app(args: &[&str]) -> Result<Arc<App>> {
+    let opt = Options::try_parse_from(["hashserv-rs"].into_iter().chain(args.iter().copied()))?;
+    let db = db::Db::open(":memory:", false, true).await?;
+    Ok(App::new(db, opt, vec![], vec![42; 32]))
+}
+
+#[tokio::test]
+async fn invalid_access_modes_fail_before_opening_storage() {
+    for (flags, expected) in [
+        ("--anon-perms @all", "anonymous user management"),
+        ("--read-only --migrate-only", "reader cannot"),
+        ("--read-only --upstream host:42", "reader cannot"),
+        ("--managed-only --anon-perms @read", "managed access"),
+        ("--mixed-auth --anon-perms @report", "mixed authentication"),
+    ] {
+        let args = ["server", "--database", ":memory:"];
+        let opt = Options::parse_from(args.into_iter().chain(flags.split_whitespace()));
+        let err = run(opt).await.unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn migration_only_returns_without_starting_a_listener() -> Result<()> {
+    let options = Options::try_parse_from([
+        "server",
+        "--database",
+        ":memory:",
+        "--migrate-only",
+        "--admin-user",
+        "operator",
+        "--admin-password",
+        "fixture",
+    ])?;
+    timeout(Duration::from_secs(5), run(options)).await??;
+    Ok(())
+}

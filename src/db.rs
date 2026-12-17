@@ -403,3 +403,6 @@ impl Db {
         Ok(json!({"count":count}))
     }
 }
+
+#[cfg(test)]
+mod tests;
