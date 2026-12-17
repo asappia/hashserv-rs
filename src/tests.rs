@@ -92,12 +92,12 @@ pub(crate) async fn operator(app: &App) -> Result<auth::User> {
 async fn connection_limit_releases_the_slot_after_a_protocol_error() -> Result<()> {
     let server = app(&["--max-connections", "1", "--log", "debug"]).await?;
     let (io, peer) = tokio::io::duplex(4096);
-    spawn(server.clone(), io, false, None);
+    spawn(server.clone(), io, false, None, None);
     let mut client = Wire::accept(peer, false).await?;
     let exchange = async {
         assert_eq!(server.slots.available_permits(), 0);
         let (other, socket) = tokio::io::duplex(128);
-        spawn(server.clone(), other, false, None);
+        spawn(server.clone(), other, false, None, None);
         assert!(Wire::accept(socket, false).await?.recv().await.is_err());
         client.send("OEHASHEQUIV 1.1").await?;
         client.send("").await?;

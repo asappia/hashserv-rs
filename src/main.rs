@@ -22,6 +22,7 @@
 mod auth;
 mod db;
 mod identity;
+mod limits;
 mod portal;
 mod rpc;
 mod wire;
@@ -109,8 +110,14 @@ struct Options {
     mixed_auth: bool,
     #[arg(long,env="HS_MAX_STALENESS",default_value="180",value_parser=clap::value_parser!(i64).range(2..=3600))]
     max_staleness: i64,
-    #[arg(long, default_value = "512")]
+    #[arg(long, env = "HS_MAX_CONNECTIONS", default_value = "512")]
     max_connections: usize,
+    #[arg(long, env = "HS_PENDING_PER_IP", default_value = "16")]
+    pending_per_ip: usize,
+    #[arg(long, env = "HS_LOGIN_SECONDS", default_value = "15")]
+    login_seconds: u64,
+    #[arg(long, env = "HS_INFLIGHT_BYTES", default_value = "50331648")]
+    inflight_bytes: usize,
     #[arg(long, env = "HS_METRICS_BIND")]
     metrics_bind: Option<String>,
     #[arg(long)]
@@ -138,6 +145,8 @@ struct App {
     requests: AtomicU64,
     errors: AtomicU64,
     slots: Arc<Semaphore>,
+    admission: Arc<limits::Admission>,
+    inflight: Arc<Semaphore>,
     queue: tokio::sync::mpsc::Sender<rpc::Work>,
 }
 impl App {
@@ -145,6 +154,12 @@ impl App {
         let slots = Arc::new(Semaphore::new(opt.max_connections));
         let (queue, rx) = tokio::sync::mpsc::channel(8192);
         let app = Arc::new(App {
+            admission: limits::Admission::new(
+                opt.max_connections,
+                opt.pending_per_ip,
+                Duration::from_secs(opt.login_seconds),
+            ),
+            inflight: Arc::new(Semaphore::new(opt.inflight_bytes)),
             db,
             opt,
             anon,
@@ -220,22 +235,33 @@ fn spawn<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
     io: T,
     ws: bool,
     tls: Option<TlsAcceptor>,
+    peer: Option<std::net::IpAddr>,
 ) {
+    let pending = if app.anon.is_empty() {
+        let Some(ticket) = app.admission.admit(peer) else {
+            return;
+        };
+        Some(ticket)
+    } else {
+        None
+    };
     let Ok(permit) = app.slots.clone().try_acquire_owned() else {
         return;
     };
     tokio::spawn(async move {
         let _hold = permit;
+        let budget = limits::Budget::new(app.inflight.clone(), pending.is_some());
         let init = async {
             let mut wire = match tls {
-                Some(a) => Wire::accept(a.accept(io).await?, true).await?,
-                None => Wire::accept(io, ws).await?,
+                Some(a) => Wire::bounded(a.accept(io).await?, true, budget).await?,
+                None => Wire::bounded(io, ws, budget).await?,
             };
             wire.handshake().await?;
             Ok::<_, anyhow::Error>(wire)
         };
-        if let Ok(Ok(mut wire)) = timeout(Duration::from_secs(15), init).await {
-            if let Err(e) = rpc::run(&app, &mut wire).await {
+        let setup = Duration::from_secs(15.min(app.opt.login_seconds));
+        if let Ok(Ok(mut wire)) = timeout(setup, init).await {
+            if let Err(e) = rpc::run(&app, &mut wire, pending).await {
                 if app.opt.log.eq_ignore_ascii_case("debug") && e.to_string() != "EOF" {
                     eprintln!("connection ended: {}", e);
                 }
@@ -269,7 +295,7 @@ async fn listen(app: Arc<App>) -> Result<()> {
         loop {
             tokio::select! {
                 _=shutdown()=>{std::fs::remove_file(path)?;return Ok(())}
-                result=listener.accept()=>spawn(app.clone(),result?.0,false,None)
+                result=listener.accept()=>spawn(app.clone(),result?.0,false,None,None)
             }
         }
     }
@@ -315,7 +341,7 @@ async fn listen(app: Arc<App>) -> Result<()> {
     loop {
         tokio::select! {
             _=shutdown()=>return Ok(()),
-            result=listener.accept()=>{let (io,_)=result?;io.set_nodelay(true)?;spawn(app.clone(),io,!prefix.is_empty(),acceptor.clone());}
+            result=listener.accept()=>{let (io,peer)=result?;io.set_nodelay(true)?;spawn(app.clone(),io,!prefix.is_empty(),acceptor.clone(),Some(peer.ip()));}
         }
     }
 }
@@ -334,6 +360,13 @@ async fn main() -> Result<()> {
 
 /// Validate the selected role before migrating, serving HTTP or accepting BitBake clients.
 async fn run(opt: Options) -> Result<()> {
+    ensure!(
+        (1..=65536).contains(&opt.max_connections)
+            && opt.pending_per_ip > 0
+            && (1..=300).contains(&opt.login_seconds)
+            && (1..=Semaphore::MAX_PERMITS).contains(&opt.inflight_bytes),
+        "invalid resource limits"
+    );
     let anon = auth::parse_perms(
         opt.anon_perms
             .split(',')

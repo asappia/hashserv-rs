@@ -228,7 +228,7 @@ async fn stream(app: &App, user: &User, w: &mut Wire, op: &str) -> Result<()> {
     loop {
         let mut batch = vec![];
         let mut end = false;
-        let mut line = w.recv().await?;
+        let mut line = timeout(Duration::from_secs(1800), w.recv()).await??;
         let start = Instant::now();
         loop {
             if line == "END" || line.is_empty() {
@@ -296,6 +296,7 @@ async fn stream(app: &App, user: &User, w: &mut Wire, op: &str) -> Result<()> {
             w.send(r.as_deref().unwrap_or(miss)).await?;
             measure(app, start);
         }
+        w.finish(false);
         if end {
             return w.send("ok").await;
         }
@@ -311,69 +312,93 @@ async fn watch(app: &App, user: &User) -> Result<()> {
     }
 }
 /// Serve one authenticated or anonymous connection after the protocol greeting.
-pub async fn run(app: &App, w: &mut Wire) -> Result<()> {
+pub async fn run(
+    app: &App,
+    w: &mut Wire,
+    mut pending: Option<crate::limits::Pending>,
+) -> Result<()> {
     let mut user = User::default();
     loop {
-        let msg = tokio::select! {
-            r=watch(app,&user)=>return r,
-            r=timeout(Duration::from_secs(1800),w.read())=>r??
-        };
-        let obj = msg.as_object().context("request must be an object")?;
-        ensure!(obj.len() == 1, "invalid request");
-        let (op, d) = obj.iter().next().unwrap();
-        match op.as_str() {
-            "ping"
-            | "auth"
-            | "get"
-            | "get-outhash"
-            | "get-stream"
-            | "exists-stream"
-            | "get-stats"
-            | "get-db-usage"
-            | "get-db-query-columns"
-            | "report"
-            | "get-user"
-            | "get-all-users"
-            | "become-user" => {}
-            "report-equiv" if !app.opt.read_only && (!user.managed || user.can(app, "@report")) => {
-            }
-            "reset-stats" | "backfill-wait" | "remove" | "gc-mark" | "gc-mark-stream"
-            | "gc-sweep" | "gc-status" | "clean-unused" | "refresh-token" | "set-user-perms"
-            | "new-user" | "delete-user"
-                if !app.opt.read_only && !user.managed => {}
-            _ => anyhow::bail!("unrecognized command"),
-        }
-        let start = Instant::now();
-        let res = if op.ends_with("-stream") {
-            tokio::select! {
-                r=watch(app,&user)=>return r,
-                r=stream(app,&user,w,op)=>r.map(|_|None)
+        let work = request(app, w, &mut user);
+        if let Some(ticket) = &pending {
+            tokio::time::timeout_at(ticket.deadline, work).await??;
+            if user.name.is_some() {
+                pending = None;
             }
         } else {
-            user.check(app).await?;
-            let r = dispatch(app, &mut user, op, d).await;
+            work.await?;
+        }
+        w.finish(pending.is_none());
+    }
+}
+
+async fn request(app: &App, w: &mut Wire, user: &mut User) -> Result<()> {
+    let msg = tokio::select! {
+        r=watch(app,user)=>return r,
+        r=timeout(Duration::from_secs(1800),w.read())=>r??
+    };
+    let obj = msg.as_object().context("request must be an object")?;
+    ensure!(obj.len() == 1, "invalid request");
+    let (op, d) = obj.iter().next().unwrap();
+    match op.as_str() {
+        "ping"
+        | "auth"
+        | "get"
+        | "get-outhash"
+        | "get-stream"
+        | "exists-stream"
+        | "get-stats"
+        | "get-db-usage"
+        | "get-db-query-columns"
+        | "report"
+        | "get-user"
+        | "get-all-users"
+        | "become-user" => {}
+        "report-equiv" if !app.opt.read_only && (!user.managed || user.can(app, "@report")) => {
+        }
+        "reset-stats" | "backfill-wait" | "remove" | "gc-mark" | "gc-mark-stream"
+        | "gc-sweep" | "gc-status" | "clean-unused" | "refresh-token" | "set-user-perms"
+        | "new-user" | "delete-user"
+            if !app.opt.read_only && !user.managed => {}
+        _ => anyhow::bail!("unrecognized command"),
+    }
+    let start = Instant::now();
+    let res = if op.ends_with("-stream") {
+        tokio::select! {
+            r=watch(app,user)=>return r,
+            r=stream(app,user,w,op)=>r.map(|_|None)
+        }
+    } else {
+        user.check(app).await?;
+        let r = dispatch(app, user, op, d).await;
+        if op == "auth" {
+            // Keep the operation count without publishing login timings.
+            app.stats.lock().unwrap().record(0.0);
+            app.requests.fetch_add(1, Ordering::Relaxed);
+        } else {
             measure(app, start);
-            r.map(Some)
-        };
-        match res {
-            Ok(Some(v)) => w.write(&v).await?,
-            Ok(None) => (),
-            Err(e) => {
-                app.errors.fetch_add(1, Ordering::Relaxed);
-                if op.ends_with("-stream") && !e.to_string().contains("not allowed") {
-                    return Err(e);
-                }
-                let message = if e.is::<sqlx::Error>() {
-                    "storage error".into()
-                } else {
-                    e.to_string()
-                };
-                w.write(&json!({"invoke-error":{"message":message}}))
-                    .await?;
+        }
+        r.map(Some)
+    };
+    match res {
+        Ok(Some(v)) => w.write(&v).await?,
+        Ok(None) => (),
+        Err(e) => {
+            app.errors.fetch_add(1, Ordering::Relaxed);
+            if op.ends_with("-stream") && !e.to_string().contains("not allowed") {
                 return Err(e);
             }
+            let message = if e.is::<sqlx::Error>() {
+                "storage error".into()
+            } else {
+                e.to_string()
+            };
+            w.write(&json!({"invoke-error":{"message":message}}))
+                .await?;
+            return Err(e);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
