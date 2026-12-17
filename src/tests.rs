@@ -384,3 +384,57 @@ async fn ws_upgrades_attribute_pending_logins_before_protocol_greeting() -> Resu
     assert!(connect("unknown").await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn anonymous_ws_admission_is_bounded_before_upgrade_without_using_session_slots() -> Result<()>
+{
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{client_async, tungstenite::Message};
+    let opt = Options::try_parse_from([
+        "server",
+        "--max-connections",
+        "8",
+        "--max-pending-handshakes-per-ip",
+        "1",
+        "--max-pending-proxy-handshakes",
+        "1",
+        "--trusted-proxy-ips",
+        r#"["192.0.2.0/24"]"#,
+        "--proxy-header",
+        "x-forwarded-for",
+        "--handshake-timeout-seconds",
+        "2",
+    ])?;
+    let db = db::Db::open(":memory:", false, true).await?;
+    let app = App::new(db, opt, vec!["@read".to_owned()], vec![])?;
+    tokio::time::pause();
+    let start = |ip| {
+        let (a, b) = tokio::io::duplex(8192);
+        spawn(app.clone(), a, true, None, Some(ip));
+        b
+    };
+    let direct = "198.51.100.1".parse()?;
+    let _stalled = start(direct);
+    let _proxied = start("192.0.2.10".parse()?);
+    assert!(app.handshakes.admit(Some(direct)).is_none());
+    assert_eq!(app.upgrades.available_permits(), 0);
+    assert_eq!(app.slots.available_permits(), 8);
+    let (mut client, _) = client_async("ws://localhost/", start("198.51.100.2".parse()?)).await?;
+    assert_eq!(app.slots.available_permits(), 8);
+    for line in ["OEHASHEQUIV 1.1", "needs-headers: true", ""] {
+        client.send(Message::text(line)).await?;
+    }
+    assert!(client
+        .next()
+        .await
+        .context("missing greeting")??
+        .to_text()?
+        .is_empty());
+    assert_eq!(app.slots.available_permits(), 7);
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+    assert!(app.handshakes.admit(Some(direct)).is_some());
+    assert_eq!(app.upgrades.available_permits(), 1);
+    assert_eq!(app.slots.available_permits(), 7);
+    Ok(())
+}

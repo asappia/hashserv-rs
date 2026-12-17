@@ -47,7 +47,7 @@ use axum::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use tower::ServiceExt;
 
-async fn portal() -> Result<(Shared, Arc<AtomicBool>)> {
+pub(super) async fn portal() -> Result<(Shared, Arc<AtomicBool>)> {
     let (id, enabled) = policy().await?;
     let portal = Portal {
         db: Db::open(":memory:", false, true).await?,
@@ -67,7 +67,7 @@ async fn portal() -> Result<(Shared, Arc<AtomicBool>)> {
     Ok((Arc::new(portal), enabled))
 }
 
-async fn session(p: &Shared, name: &str) -> Result<HeaderMap> {
+pub(super) async fn session(p: &Shared, name: &str) -> Result<HeaderMap> {
     let subject = subject(name);
     let epoch = p.check(&subject, true).await?;
     let csrf = random();
@@ -95,7 +95,7 @@ async fn request(p: &Shared, h: &HeaderMap, path: &str, body: Value) -> Result<R
     req.extensions_mut()
         .insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>()?));
     req.headers_mut().extend(h.clone());
-    Ok(routes(p.clone()).oneshot(req).await?)
+    Ok(routes(p.clone(), 4096).oneshot(req).await?)
 }
 
 async fn api(p: &Shared, h: &HeaderMap, path: &str, body: Value) -> Result<Value> {

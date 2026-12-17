@@ -124,7 +124,7 @@ async fn invalid_roles_and_reserved_device_names_are_rejected() -> Result<()> {
     Ok(())
 }
 
-async fn managed(app: &App) -> Result<User> {
+pub(crate) async fn managed(app: &App) -> Result<User> {
     let now = Utc::now().timestamp();
     sqlx::query("INSERT INTO hs_grants(subject,checked) VALUES('alice',$1)")
         .bind(now)
@@ -229,5 +229,34 @@ async fn managed_devices_and_rotation_share_the_subjects_quota() -> Result<()> {
         .fetch_all(&app.db.pool)
         .await?;
     assert_eq!(records, [3]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_native_sessions_cannot_report_or_create_equivalences() -> Result<()> {
+    for change in [
+        "UPDATE users SET permissions='@read'",
+        "UPDATE users SET token='rotated'",
+        "DELETE FROM users",
+    ] {
+        let app = crate::tests::app(&[]).await?;
+        let user = crate::tests::operator(&app).await?;
+        user.check(&app).await?;
+        user.require(&app, "@report")?;
+        sqlx::query(change).execute(&app.db.pool).await?;
+        for row in [
+            json!({"method":"m","taskhash":"t","outhash":"o","unihash":"b".repeat(64)}),
+            json!({"method":"m","taskhash":"t","unihash":"b".repeat(64)}),
+        ] {
+            let err = app
+                .db
+                .record(&row, Some((&user, 180)), None, false)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("revoked"), "{change}: {err}");
+            assert!(app.db.get("m", "t").await?.is_none());
+            assert!(app.db.full("m", "o", true, false).await?.is_null());
+        }
+    }
     Ok(())
 }

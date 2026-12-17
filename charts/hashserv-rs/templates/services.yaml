@@ -186,8 +186,17 @@ spec:
             {{- include "hs.database" (dict "root" $ "role" $role) | nindent 12 }}
             {{- $l := $.Values.limits }}
             {{- $settings := dict "CONNECTIONS_PER_ACCOUNT" $l.connectionsPerAccount "SESSION_SECONDS" $l.sessionSeconds "TOKEN_CHANGES_PER_MINUTE" $l.tokenChangesPerMinute "DEVICE_ROWS" $l.deviceRows "AUDIT_ROWS" $l.auditRows "MAX_CONNECTIONS" $l.maxConnections "PENDING_PER_IP" $l.pendingPerIp "LOGIN_SECONDS" $l.loginSeconds "INFLIGHT_BYTES" $l.inflightBytes "REPORT_BYTES" $l.reportBytes "WRITER_BYTES" $l.writerBytes "WRITER_ROWS" $l.writerRows "TOTAL_BYTES" $l.totalBytes "TOTAL_ROWS" $l.totalRows }}
+            {{- if $portal }}
+            {{- $http := $p.limits }}
+            {{- $_ := merge $settings (dict "PORTAL_MAX_CONNECTIONS" $http.maxConnections "PORTAL_MAX_CONNECTIONS_PER_IP" $http.maxConnectionsPerIp "PORTAL_MAX_CONCURRENT_REQUESTS" $http.maxConcurrentRequests "PORTAL_HEADER_TIMEOUT_SECONDS" $http.headerTimeoutSeconds "PORTAL_BODY_TIMEOUT_SECONDS" $http.bodyTimeoutSeconds "PORTAL_REQUEST_TIMEOUT_SECONDS" $http.requestTimeoutSeconds "PORTAL_MAX_BODY_BYTES" $http.maxBodyBytes "PORTAL_IDLE_TIMEOUT_SECONDS" $http.idleTimeoutSeconds) }}
+            {{- else }}
+            {{- $_ := merge $settings (dict "MAX_PENDING_HANDSHAKES" $l.maxPendingHandshakes "MAX_PENDING_HANDSHAKES_PER_IP" $l.maxPendingHandshakesPerIp "MAX_PENDING_PROXY_HANDSHAKES" $l.maxPendingProxyHandshakes "HANDSHAKE_TIMEOUT_SECONDS" $l.handshakeTimeoutSeconds) }}
+            {{- end }}
             {{- range $key, $value := $settings }}
             {{- if or (le (int64 $value) 0) (ne (float64 (int64 $value)) (float64 $value)) }}{{ fail (printf "%s must be a positive integer" $key) }}{{ end }}
+            {{- if and (eq $key "HANDSHAKE_TIMEOUT_SECONDS") (gt (int64 $value) 300) }}{{ fail "handshakeTimeoutSeconds exceeds 300" }}{{ end }}
+            {{- if and (hasPrefix "PORTAL_" $key) (hasSuffix "_SECONDS" $key) (gt (int64 $value) 3600) }}{{ fail (printf "%s exceeds 3600" $key) }}{{ end }}
+            {{- if and (or (hasPrefix "PORTAL_" $key) (hasPrefix "MAX_PENDING_" $key)) (gt (int64 $value) 65536) }}{{ fail (printf "%s exceeds 65536" $key) }}{{ end }}
             - name: HS_{{ $key }}
               value: {{ int64 $value | quote }}
             {{- end }}

@@ -21,11 +21,22 @@ ingress = next(d for d in portal if d["kind"]=="Ingress")
 assert "writer" not in str(ingress)
 reader = next(d for d in portal if d["kind"]=="Deployment" and d["metadata"]["name"].endswith("-reader"))
 assert "--managed-only" in reader["spec"]["template"]["spec"]["containers"][0]["args"]
+rpc = {e["name"]: e for e in reader["spec"]["template"]["spec"]["containers"][0]["env"]}
+assert rpc["HS_MAX_PENDING_HANDSHAKES"]["value"] == "64"
+assert rpc["HS_MAX_PENDING_HANDSHAKES_PER_IP"]["value"] == "16"
+assert rpc["HS_MAX_PENDING_PROXY_HANDSHAKES"]["value"] == "32"
+assert rpc["HS_HANDSHAKE_TIMEOUT_SECONDS"]["value"] == "10"
+assert "HS_PORTAL_MAX_CONNECTIONS" not in rpc
 for profile, days in (("portal", "90"), ("portal100", "100")):
     pod = next(d for d in resources(profile) if d["kind"] == "Deployment" and d["metadata"]["name"].endswith("-portal"))
     env = {e["name"]: e for e in pod["spec"]["template"]["spec"]["containers"][0]["env"]}
     assert env["HS_TOKEN_TTL_DAYS"]["value"] == days
     assert "HS_TOKEN_TTL" not in env
+    assert "HS_MAX_PENDING_HANDSHAKES" not in env
+    assert env["HS_PORTAL_BODY_TIMEOUT_SECONDS"]["value"] == ("7" if days == "100" else "10")
+    assert env["HS_PORTAL_MAX_BODY_BYTES"]["value"] == "4096"
+    assert env["HS_PORTAL_MAX_CONNECTIONS_PER_IP"]["value"] == "32"
+    assert env["HS_PORTAL_MAX_CONCURRENT_REQUESTS"]["value"] == "128"
     assert env["HS_TOTAL_BYTES"]["value"] == "5368709120"
     assert env["HS_WRITER_ROWS"]["value"] == ("9" if days == "100" else "1000000")
     assert env["HS_PRIVATE_STATS"]["value"] == ("true" if days == "100" else "false")

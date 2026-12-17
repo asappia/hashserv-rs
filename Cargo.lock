@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "hashserv-rs"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -842,6 +842,8 @@ dependencies = [
  "clap",
  "futures-util",
  "hmac",
+ "hyper",
+ "hyper-util",
  "ipnet",
  "jsonwebtoken",
  "rand 0.8.8",

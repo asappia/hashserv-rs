@@ -49,19 +49,27 @@ async fn read_permission_allows_equivalence_lookup_without_publishing() -> Resul
     let stored = dispatch(&server, &mut reader, "get", &full).await?;
     assert_eq!(stored["owner"], "operator");
     let mut other = json!({"method":"m","taskhash":"b","unihash":"b".repeat(64),"outhash":"o"});
-    assert_eq!(lookup(&server, "get-outhash", &other).await?, stored);
+    assert_eq!(
+        lookup(&server, &User::default(), "get-outhash", &other).await?,
+        stored
+    );
     for output in ["o", "new"] {
         other["outhash"] = json!(output);
         let answer = dispatch(&server, &mut reader, "report", &other).await?;
         let expected = if output == "o" { &data } else { &other };
         assert_eq!(answer["unihash"], expected["unihash"]);
-        assert!(lookup(&server, "get", &other).await?.is_null());
+        assert!(lookup(&server, &User::default(), "get", &other)
+            .await?
+            .is_null());
     }
     for op in ["report-equiv", "gc-status", "reset-stats"] {
         assert!(dispatch(&server, &mut reader, op, &other).await.is_err());
     }
     let saved = dispatch(&server, &mut admin, "report-equiv", &other).await?;
-    assert_eq!(lookup(&server, "get", &other).await?, saved);
+    assert_eq!(
+        lookup(&server, &User::default(), "get", &other).await?,
+        saved
+    );
     measure(&server, Instant::now());
     let before = dispatch(&server, &mut admin, "reset-stats", &Value::Null).await?;
     let after = dispatch(&server, &mut reader, "get-stats", &Value::Null).await?;
@@ -266,7 +274,7 @@ async fn reports_preserve_the_upstream_mapping_and_lookup_populates_the_cache() 
         let answer = dispatch(&server, &mut admin, "report", &report).await?;
         assert_eq!(answer, row("m", "local", &"c".repeat(64)));
         let q = json!({"taskhash":"remote","method":"m"});
-        let fetched = lookup(&server, "get", &q).await?;
+        let fetched = lookup(&server, &User::default(), "get", &q).await?;
         assert_eq!(fetched, row("m", "remote", &"d".repeat(64)));
         let cached = server.db.get("m", "remote").await?;
         assert_eq!(cached, Some("d".repeat(64)));
@@ -309,12 +317,24 @@ async fn stats_do_not_publish_login_latency_and_can_be_private() -> Result<()> {
 
 #[tokio::test]
 async fn full_responses_hold_capacity_until_the_write_completes_or_is_cancelled() -> Result<()> {
+    blocked_reply(false).await
+}
+
+#[tokio::test]
+async fn revocation_interrupts_a_blocked_personal_reply_and_releases_capacity() -> Result<()> {
+    blocked_reply(true).await
+}
+
+async fn blocked_reply(personal: bool) -> Result<()> {
     use crate::limits::Budget;
     use crate::wire::REPLY_RESERVATION;
-    let app = app(&[]).await?;
+    let app = app(&["--mixed-auth"]).await?;
     let mut user = operator(&app).await?;
     let data = json!({"method":"test","taskhash":"a","outhash":"out","unihash":"a".repeat(64),"outhash_siginfo":"x".repeat(65536)});
     dispatch(&app, &mut user, "report", &data).await?;
+    if personal {
+        user = crate::auth::tests::managed(&app).await?;
+    }
     let (a, b) = tokio::io::duplex(512);
     let budget = Budget::new(app.inflight.clone(), false);
     budget.assign(&app.accounts, user.account().unwrap())?;
@@ -337,6 +357,15 @@ async fn full_responses_hold_capacity_until_the_write_completes_or_is_cancelled(
             cap - REPLY_RESERVATION as usize
         );
         assert_eq!(local.available_permits(), 0);
+        if personal {
+            sqlx::query("UPDATE hs_devices SET revoked=1")
+                .execute(&app.db.pool)
+                .await?;
+            let err = timeout(Duration::from_secs(5), &mut work)
+                .await?
+                .unwrap_err();
+            assert!(err.to_string().contains("revoked"), "{err}");
+        }
     }
     assert_eq!(app.full_replies.available_permits(), cap);
     assert_eq!(local.available_permits(), 1);
