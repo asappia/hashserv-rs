@@ -4,7 +4,7 @@
 //! Exits when its one loopback client disconnects.
 #![forbid(unsafe_code)]
 
-use hashserv_rs::Store;
+use hashserv_model::Store;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;

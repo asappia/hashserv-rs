@@ -17,7 +17,10 @@ output.mkdir(exist_ok=True)
 prefix = "/hashserv-rs/"
 pages = ["", "quickstart/", "tokens/", "roles/", "deploy/", "deploy/identity/",
          "rust/", "protocol/", "tests/"]
-references = ["api/server/hashserv_rs/", "api/model/hashserv_rs/"]
+references = {
+    "api/hashserv_rs/": "rpc/index.html",
+    "api/hashserv_model/": "struct.Store.html",
+}
 assert len(list((site / "screens").glob("*.png"))) == 6
 assert not any(path.is_symlink() for path in site.rglob("*"))
 assert not any(path.name.endswith(("-issued.png", "-long-label.png")) for path in site.rglob("*"))
@@ -50,12 +53,12 @@ def check(browser, base, width):
     page.on("response", lambda r: errors.append(r.url) if r.status >= 400 else None)
     page.on("request", lambda r: errors.append(r.url) if not r.url.startswith(base)
             and r.url.startswith(("http:", "https:")) else None)
-    for route in pages + references:
+    for route in [*pages, *references]:
         response = page.goto(base + route)
         assert response.ok, route
         expect(page.locator("body")).to_contain_text("2026 Alessandro Sappia")
         if route in references:
-            item = "rpc/index.html" if "server" in route else "struct.Store.html"
+            item = references[route]
             expect(page.locator(f'main a[href="{item}"]').first).to_be_visible()
             continue
         if width == 1280:

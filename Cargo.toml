@@ -9,6 +9,10 @@ description = "BitBake hash equivalence server with individual developer credent
 repository = "https://github.com/asappia/hashserv-rs"
 publish = false
 
+[lib]
+name = "hashserv_model"
+path = "src/lib.rs"
+
 [workspace]
 resolver = "2"
 

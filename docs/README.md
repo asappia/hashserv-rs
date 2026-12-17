@@ -19,7 +19,7 @@ Open [the preview](http://127.0.0.1:8000/). The static output is in `target/site
 ## Edit the guide
 
 - Edit the Markdown in [guide](guide/), the [deployment guides](../deploy/) or the [test inventory](../tests/README.md). The protocol page uses the [RPC matrix](../compat/Protocol_matrix.csv).
-- Edit Rust doc comments in [src](../src/). The build tests the library example and checks links with rustdoc warnings treated as errors. It runs `cargo doc --no-deps` twice. The second run uses a temporary manifest in `target/doc-server/` with only the original binary entry point to avoid a name collision.
+- Edit Rust doc comments in [src](../src/). The build tests the library example and checks links with rustdoc warnings treated as errors. It runs `cargo doc --locked --no-deps --lib --bins` once and moves both references to `target/site/api/`.
 - Capture new views using only synthetic data in [responsive.py](../tests/responsive.py). The build copies six approved images. Never add credentials, a live browser capture, the entire screenshots directory or a working deployment configuration.
 - CI reuses the responsive job’s artifact via `bash docs/build.sh --use-ci-screenshots`. Preview images of the documentation itself stay in a separate Actions artifact.
 

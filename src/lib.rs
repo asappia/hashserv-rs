@@ -7,13 +7,13 @@
 //! equivalence without changing either index.
 //!
 //! Use this crate to test equivalence rules in a single process. The
-//! [server](https://asappia.github.io/hashserv-rs/api/server/hashserv_rs/)
+//! [server](https://asappia.github.io/hashserv-rs/api/hashserv_rs/)
 //! implements the network protocol, SQL storage and identity checks.
 //!
 //! # Two tasks, one output
 //!
 //! ```
-//! use hashserv_rs::Store;
+//! use hashserv_model::Store;
 //!
 //! let mut store = Store::default();
 //! let first = "a".repeat(64);
@@ -23,7 +23,7 @@
 //! assert_eq!(winner, first);
 //! assert_eq!(store.get("build", "task-b"), Some(first.as_str()));
 //! assert!(!store.exists(&second));
-//! # Ok::<(), hashserv_rs::InvalidUnihash>(())
+//! # Ok::<(), hashserv_model::InvalidUnihash>(())
 //! ```
 
 #![forbid(unsafe_code)]

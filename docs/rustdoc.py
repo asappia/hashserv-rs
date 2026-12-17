@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Alessandro Sappia
 # SPDX-License-Identifier: GPL-2.0-only
-"""Finish the two standalone rustdoc trees and validate their local links."""
+"""Validate local links in the shared rustdoc output for both crates."""
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -35,24 +35,23 @@ links = {
     "super::Span::current()": "struct.Span.html#method.current",
     "crate::Span": "struct.Span.html",
 }
-for target in ("model", "server"):
-    root = Path("target/site/api") / target
-    # Rustdoc's Help and Settings pages link back to the directory root.
-    index = root / "index.html"
-    if not index.exists():
-        index.write_text(
-            '<!doctype html><html lang="en"><meta charset="utf-8">'
-            '<meta http-equiv="refresh" content="0;url=hashserv_rs/index.html">'
-            '<title>hashserv-rs</title><a href="hashserv_rs/index.html">Rust documentation</a>'
-            '<p>Copyright © 2026 Alessandro Sappia</p></html>\n'
-        )
-    for page in root.rglob("*.html"):
-        content = page.read_text()
-        if page.is_relative_to(root / "hashserv_rs"):
-            original = content
-            for old, new in links.items():
-                content = content.replace(f'href="{old}"', f'href="{tracing}{new}"')
-            if content != original:
-                page.write_text(content)
-        CheckLinks(page).feed(content)
-    print(f"Local rustdoc links checked for {target}")
+root = Path("target/site/api")
+# Rustdoc's Help and Settings pages link back to the directory root.
+index = root / "index.html"
+if not index.exists():
+    index.write_text(
+        '<!doctype html><html lang="en"><meta charset="utf-8">'
+        '<meta http-equiv="refresh" content="0;url=../rust/">'
+        '<title>hashserv-rs</title><a href="../rust/">Rust documentation</a>'
+        '<p>Copyright © 2026 Alessandro Sappia</p></html>\n'
+    )
+for page in root.rglob("*.html"):
+    content = page.read_text()
+    if page.relative_to(root).parts[0] in {"hashserv_rs", "hashserv_model"}:
+        original = content
+        for old, new in links.items():
+            content = content.replace(f'href="{old}"', f'href="{tracing}{new}"')
+        if content != original:
+            page.write_text(content)
+    CheckLinks(page).feed(content)
+print("Local rustdoc links checked for both crates")
