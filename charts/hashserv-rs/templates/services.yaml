@@ -51,6 +51,7 @@ spec:
     - name: http
       port: {{ ternary 8080 8686 $portal }}
       targetPort: http
+{{- if $exposed }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -68,7 +69,6 @@ spec:
         {{- if and $exposed $ing.gatewayProbe }}
         - {protocol: TCP, port: 9091}
         {{- end }}
-      {{- if $exposed }}
       from:
         {{- if $ing.controllerNamespace }}
         - namespaceSelector:
@@ -82,7 +82,7 @@ spec:
             cidr: {{ ternary $entry (printf "%s/%s" $entry (ternary "128" "32" (contains ":" $entry))) (contains "/" $entry) | quote }}
         {{- end }}
         {{- end }}
-      {{- end }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment

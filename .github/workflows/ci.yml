@@ -207,6 +207,9 @@ jobs:
       - name: Header and frame boundaries, IPv6 and UTF-8
         if: matrix.suite == 'clients'
         run: python3 tests/protocol.py
+      - name: Traefik WebSocket proxy with original BitBake client
+        if: matrix.suite == 'clients'
+        run: python3 tests/traefik.py
       - name: BitBake 2.8.1 user credentials
         if: matrix.suite == 'clients'
         run: |

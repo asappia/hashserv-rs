@@ -217,6 +217,9 @@ async fn managed_devices_and_rotation_share_the_subjects_quota() -> Result<()> {
     let mut rotated = User::default();
     let login = json!({"username":"dev-a","token":"new"});
     rotated.authenticate(&app, &login).await?;
+    assert!(first.account().is_some());
+    assert_eq!(first.account(), second.account());
+    assert_eq!(first.account(), rotated.account());
     for (t, user) in [("second", second), ("rotated", rotated)] {
         let row = json!({"method":"m","taskhash":t,"unihash":"a".repeat(64)});
         app.db.record(&row, Some((&user, 180)), None, false).await?;
