@@ -11,7 +11,10 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{
+        atomic::Ordering,
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -111,14 +114,23 @@ fn admit_backfill(
     );
     pending.keys.insert(key.clone());
     *pending.accounts.entry(account.to_owned()).or_default() += 1;
-    Ok(Some(BackfillTicket { state: state.clone(), key, account: account.to_owned() }))
+    Ok(Some(BackfillTicket {
+        state: state.clone(),
+        key,
+        account: account.to_owned(),
+    }))
 }
 
 fn enqueue_backfill(app: &App, user: &User, data: Value) -> Result<()> {
-    let key = (field(&data, "method")?.to_owned(), field(&data, "taskhash")?.to_owned());
+    let key = (
+        field(&data, "method")?.to_owned(),
+        field(&data, "taskhash")?.to_owned(),
+    );
     let account = user.account().unwrap_or_else(|| "anonymous".into());
     if let Some(ticket) = admit_backfill(&app.backfills, &account, key)? {
-        app.queue.try_send(Work::Fetch(data, ticket)).map_err(|_| anyhow::anyhow!("upstream backfill busy"))?;
+        app.queue
+            .try_send(Work::Fetch(data, ticket))
+            .map_err(|_| anyhow::anyhow!("upstream backfill busy"))?;
     }
     Ok(())
 }
@@ -295,7 +307,10 @@ fn stream_item(op: &str, line: &str) -> Result<String> {
         }
         "get-stream" => {
             let (m, t) = split(line)?;
-            ensure!(!m.chars().any(char::is_control) && !t.chars().any(char::is_control), "invalid stream item");
+            ensure!(
+                !m.chars().any(char::is_control) && !t.chars().any(char::is_control),
+                "invalid stream item"
+            );
             Ok(format!("{m} {t}"))
         }
         _ => Ok(line.to_owned()),
@@ -379,7 +394,10 @@ async fn stream(app: &App, user: &User, w: &mut Wire, op: &str) -> Result<()> {
                         enqueue_backfill(app, user, data)?;
                     }
                     if op == "exists-stream" {
-                        ensure!(matches!(value.as_str(), "true" | "false"), "invalid upstream exists reply");
+                        ensure!(
+                            matches!(value.as_str(), "true" | "false"),
+                            "invalid upstream exists reply"
+                        );
                     }
                     for i in indices {
                         results[i] = Some(value.clone());
@@ -586,7 +604,9 @@ mod security_regressions {
         assert!(admit_backfill(&state, "bob", key.clone())?.is_none());
         let mut tickets = vec![];
         for i in 1..BACKFILLS_PER_ACCOUNT {
-            tickets.push(admit_backfill(&state, "alice", ("method".into(), i.to_string()))?.unwrap());
+            tickets.push(
+                admit_backfill(&state, "alice", ("method".into(), i.to_string()))?.unwrap(),
+            );
         }
         assert!(admit_backfill(&state, "alice", ("method".into(), "extra".into())).is_err());
         assert!(admit_backfill(&state, "bob", ("method".into(), "extra".into()))?.is_some());
