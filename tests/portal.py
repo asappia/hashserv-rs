@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
 import tempfile
@@ -50,6 +51,8 @@ class Broker(BaseHTTPRequestHandler):
         claims = dict(iss=authority + "/realms/fixture", sub=oid, aud="portal", azp="portal",
                       iat=now, auth_time=now, exp=now+300, tid=ids["TENANT_ID"], oid=oid,
                       nonce=state["nonce"], idp="entra-saml")
+        if "other" in state:
+            claims["sub"] = claims["oid"] = state["other"]
         mode = form["code"][0]
         if mode in ("nonce", "tid", "idp", "aud", "iss"):
             claims[mode] = "wrong"
@@ -134,6 +137,14 @@ def check(db, directory):
         assert requests.post(url, headers={"Cookie":session["Cookie"]}, json={"action":"create"}, timeout=5).status_code == 403
         first = action("create", label="laptop")
         assert first["token"] not in requests.get(url, headers=session, timeout=5).text
+        original = session
+        state["other"] = str(uuid.uuid4())
+        session = login(base)
+        del state["other"]
+        assert not requests.get(url, headers=session, timeout=5).json()["devices"]
+        action("rotate", 403, username=first["username"])
+        action("revoke", 403, username=first["username"])
+        session = original
         with client(ro, first) as live:
             assert live.get_user()["permissions"] == ["@read"]
             assert live.get_unihash(METHOD, "a") == digest("a")
@@ -143,7 +154,15 @@ def check(db, directory):
             denied(lambda: c.get_taskhash(METHOD, "a"))
         with client(ro, first) as c:
             denied(lambda: c.get_taskhash(METHOD, "a"))
-        action("revoke", username=current["username"])
+        # An idle stream must be closed even without any further client query.
+        host, port = ro2.rsplit(":", 1)
+        with socket.create_connection((host, int(port)), timeout=5) as idle, idle.makefile("rb") as wire:
+            auth = {"auth":{"username":current["username"],"token":current["token"]}}
+            idle.sendall(b"OEHASHEQUIV 1.1\n\n" + json.dumps(auth).encode() + b'\n{"get-stream":null}\n')
+            assert json.loads(wire.readline())["result"]
+            assert json.loads(wire.readline()) == "ok"
+            action("revoke", username=current["username"])
+            assert wire.readline() == b""
         with client(ro, current) as c:
             denied(lambda: c.get_taskhash(METHOD, "a"))
         for mode in ("disabled","group","assignment","offline"):

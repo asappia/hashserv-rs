@@ -96,7 +96,7 @@ jobs:
         run: |
           python3 -m venv .venv
           source .venv/bin/activate
-          pip install websockets==15.0.1 requests "PyJWT[crypto]>=2.10,<3" pyyaml
+          pip install websockets==15.0.1 requests "PyJWT[crypto]>=2.10,<3" pyyaml "sqlalchemy[asyncio]>=2,<3" asyncpg
           echo "PYTHONPATH=$PWD/upstream/lib" >> "$GITHUB_ENV"
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: BitBake runqueue builds and setscene

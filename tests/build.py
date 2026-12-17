@@ -23,9 +23,18 @@ class Builds(RunQueueTests):
             for task in self.alltasks + ["populate_lic"] for suffix in ("", "_setscene")))
         self.address = self.enterContext(server(self.db, "--anon-perms", "@read,@report"))
 
+        # bitbake-worker resets BB_HASHSERVE to the cooker's auto-server
+        # address (None with a direct endpoint). Keep the endpoint visible
+        # to the fixture's stamptask() guard via a recipe-level setting.
+        for recipe in ("a1", "b1", "e1"):
+            (Path(dbdir.name) / f"{recipe}.bbappend").write_text(
+                f'BB_HASHSERVE = "{self.address}"\n')
+        with self.fixture.open("a") as config:
+            config.write(f'EXTRA_BBFILES = "{dbdir.name}/*.bbappend"\n')
+
     def run_bitbakecmd(self, cmd, *args, **kwargs):
         assert kwargs["extraenv"]["BB_HASHSERVE"] == "auto"
-        kwargs["extraenv"]["BB_HASHSERVE"] = self.address
+        kwargs["extraenv"] = dict(kwargs["extraenv"], BB_HASHSERVE=self.address)
         return super().run_bitbakecmd([cmd[0], "-R", str(self.fixture), *cmd[1:]], *args, **kwargs)
 
     def tearDown(self):

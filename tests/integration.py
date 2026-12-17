@@ -155,4 +155,6 @@ if __name__ == "__main__":
         print("SQLite migration, rollback, restart and two-writer race passed")
         if "TEST_POSTGRES" in os.environ:
             exercise(os.environ["TEST_POSTGRES"])
-            print("PostgreSQL restart and two-writer race passed")
+            upstream_url = os.environ["TEST_POSTGRES"].replace("postgres://", "postgresql+asyncpg://", 1)
+            interoperability(upstream_url)
+            print("PostgreSQL restart, two-writer race and SQLAlchemy handover passed")
