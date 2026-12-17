@@ -21,6 +21,30 @@ jobs:
           name: responsive-screenshots
           path: target/screenshots/
           retention-days: 7
+  unit-coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-linux-${{ hashFiles('Cargo.lock') }}-v2
+          restore-keys: cargo-linux-
+      - name: Install LLVM tools matching rustc
+        run: rustup component add llvm-tools-preview
+      - name: Measure Rust unit tests
+        run: bash tests/unit-coverage.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unit-coverage
+          path: target/unit-coverage/
+          if-no-files-found: error
+          retention-days: 14
   rust:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -35,6 +59,17 @@ jobs:
             target
           key: cargo-linux-${{ hashFiles('Cargo.lock') }}-v2
           restore-keys: cargo-linux-
+      - name: Prepare and inspect Rustls provider lockfile
+        run: |
+          sed -i 's/features=\["ring","tls12"\]/features=["aws_lc_rs","tls12"]/' Cargo.toml
+          cargo metadata --format-version=1 --filter-platform x86_64-unknown-linux-gnu >/dev/null
+          git diff --stat Cargo.lock
+          grep -A3 'pub fn default_provider' ~/.cargo/registry/src/*/rustls-0.23.49/src/crypto/aws_lc_rs/mod.rs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: provider-lock
+          path: Cargo.lock
+          retention-days: 1
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
       - name: Run Rust unit and integration tests
