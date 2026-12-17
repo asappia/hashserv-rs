@@ -215,7 +215,8 @@ impl Identity {
             if response.status() == StatusCode::NOT_FOUND {
                 return Ok(false);
             }
-            let user: Value = response.error_for_status()?.json().await?;
+            ensure!(response.status() == StatusCode::OK, "directory unavailable");
+            let user: Value = response.json().await?;
             ensure!(user["id"] == id, "directory identity mismatch");
             return Ok(user["active"] == true
                 && user["groups"]
@@ -223,16 +224,15 @@ impl Identity {
                     .is_some_and(|items| items.iter().any(|item| item["value"] == *group)));
         }
 
-        let decision: Value = self
+        let response = self
             .http
             .post(self.access.clone())
             .bearer_auth(&self.access_token)
             .json(&serde_json::json!({"iss": issuer, "sub": sub, "client_id": client}))
             .send()
-            .await?
-            .error_for_status()?
-            .json()
             .await?;
+        ensure!(response.status() == StatusCode::OK, "policy unavailable");
+        let decision: Value = response.json().await?;
         decision["allowed"]
             .as_bool()
             .context("invalid access decision")

@@ -30,7 +30,7 @@ button,input,a{max-width:100%}
   form,#once{padding:16px}
   form div{display:grid;grid-template-columns:minmax(0,1fr)}
   .actions{width:100%}
-  .actions button{flex:1}
+  .actions button{flex:1;padding:9px 8px}
   h2{margin:0}
   .row{margin-bottom:16px}
   pre{font-size:13px;line-height:1.6}

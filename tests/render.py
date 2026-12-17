@@ -46,7 +46,12 @@ assert set(mixed) == {"portal", "shared"} and "--mixed-auth" in args(mixed["shar
 assert "HS_READER_GROUP" not in str(mixed["portal"])
 split = deployments("split")
 assert set(split) == {"portal", "developers", "automation"}
-assert split["developers"]["replicas"] == 2
+assert split["developers"]["replicas"] == split["automation"]["replicas"] == 1
+scaled = deployments("scaled")
+assert set(scaled) == {"portal", "automation", "developers", "mirror"}
+assert scaled["developers"]["replicas"] == 2
+assert set(deployments("portalonly")) == {"portal"}
+assert len(next(d for d in resources("portalonly") if d["kind"] == "Ingress")["spec"]["rules"]) == 1
 assert "--managed-only" in args(split["developers"])
 assert "--read-only" not in args(split["automation"])
 assert "HS_DEVICE_KEY" not in str(split["automation"])

@@ -156,6 +156,9 @@ spec:
               value: {{ $.Values.reader.maxStaleness | quote }}
             {{- end }}
             {{- if $portal }}
+            {{- if hasKey $p "tokenTTL" }}
+            {{- fail "replace portal.tokenTTL in seconds with portal.tokenTTLDays in days" }}
+            {{- end }}
             {{- if not (regexMatch "^[1-9][0-9]*$" (toString $p.tokenTTLDays)) }}
             {{- fail "portal.tokenTTLDays must be a positive whole number of days" }}
             {{- end }}
@@ -212,6 +215,9 @@ spec:
   template:
     spec:
       restartPolicy: OnFailure
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
       automountServiceAccountToken: false
       containers:
         - name: schema

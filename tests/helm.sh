@@ -11,6 +11,9 @@ if helm template bad "$chart" -f deploy/portal-values.yaml --set portal.tokenTTL
 helm template demo "$chart" -f deploy/single-values.yaml > /tmp/single.yaml
 helm template demo "$chart" -f deploy/portal-values.yaml -f deploy/mixed-values.yaml --set portal.accessMode=policy > /tmp/mixed.yaml
 helm template demo "$chart" -f deploy/portal-values.yaml -f deploy/split-values.yaml > /tmp/split.yaml
+helm template demo "$chart" -f deploy/portal-values.yaml -f deploy/split-values.yaml --set servers.developers.replicas=2,servers.mirror.mode=readOnly > /tmp/scaled.yaml
+helm template demo "$chart" -f deploy/portal-values.yaml --set-json 'servers={}' --set-string ingress.server= > /tmp/portalonly.yaml
+if helm template bad "$chart" -f deploy/portal-values.yaml --set portal.tokenTTL=86400 >/dev/null 2>&1; then exit 1; fi
 helm template demo "$chart" --set servers.mirror.mode=readOnly > /tmp/readonly.yaml
 if helm template bad "$chart" --set servers.bad.mode=invalid >/dev/null 2>&1; then exit 1; fi
 if helm template bad "$chart" -f deploy/single-values.yaml --set ingress.enabled=true >/dev/null 2>&1; then exit 1; fi

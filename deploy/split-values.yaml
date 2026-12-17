@@ -7,6 +7,6 @@ servers:
   developers:
     mode: readOnly
     auth: managed
-    replicas: 2
+    replicas: 1
 ingress:
   server: developers

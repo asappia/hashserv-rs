@@ -46,6 +46,8 @@ class Broker(BaseHTTPRequestHandler):
             assert request["client_id"] == "portal" and request["sub"]
             if state["mode"] == "offline":
                 return self.reply({}, 503)
+            if state["mode"] == "redirect":
+                return self.reply({"allowed":True}, 302)
             return self.reply({"allowed":state["mode"] == "normal"})
         form = parse_qs(body.decode())
         assert self.path == "/sign-in/exchange"
@@ -82,7 +84,8 @@ class Broker(BaseHTTPRequestHandler):
             return self.reply({}, 404)
         user = unquote(self.path.rsplit("/", 1)[1])
         self.reply({"id":user, "active":mode != "disabled",
-                    "groups":[] if mode == "group" else [{"value":"builders"}]})
+                    "groups":[] if mode == "group" else [{"value":"builders"}]},
+                   302 if mode == "redirect" else 200)
 
 
 def login(base, code="ok"):
@@ -156,6 +159,9 @@ def check(db, directory):
                 return result
 
         assert requests.post(url, headers={"Cookie":session["Cookie"]}, json={"action":"create"}, timeout=5).status_code == 403
+        state["mode"] = "redirect"
+        action("create", 403, label="refuse unexpected status")
+        state["mode"] = "normal"
         first = action("create", label="laptop")
         listing = requests.get(url, headers=session, timeout=5)
         assert first["token"] not in listing.text

@@ -3,15 +3,15 @@ Architecture and implementation plan · 16 December 2026
 
 ## 1. BitBake Hashserv in Rust
 
-Separate developer reads from CI writes. Add a web portal for SAML sign-in, personal credentials and revocation. Standard BitBake clients keep their native protocol.
+This study uses separate developer and CI services as one deployment example. A single server or several named endpoints can use the same storage and protocol. See the [current Helm configurations](../deploy/README.md).
 
 ```mermaid
 flowchart TD
-  A["Entra ID"] -->|SAML| B["SSO broker"]
+  A["SSO provider"] -->|SAML| B["SSO broker"]
   B -->|OIDC| P["Rust portal"]
   P -->|Show once| D["Developer"]
   P --> I["Identity schema"]
-  A -->|Graph reads| S["Rust reconciler"]
+  Y["Directory or policy service"] -->|Access checks| S["Rust reconciler"]
   S --> I
   D -->|Personal token| C["BitBake"]
   C -->|WSS| R["Rust reader"]
@@ -22,35 +22,35 @@ flowchart TD
   W -->|Report| H
 ```
 
-The developer copies the generated password into a private `~/.netrc` entry. Each connection authenticates with an individual username. Only the reader accepts developer build traffic. The CI writer stays behind a separate Kubernetes Service. [1–4]
+In this split example, the developer copies a generated password into a private `~/.netrc` entry. A separate service accepts CI traffic. On a shared endpoint, native account permissions and the personal read-only policy distinguish the two kinds of user. [1–4]
 
 ### Decisions for the first release
 
 | Decision | Design consequence |
 |---|---|
-| One Rust server, two roles | Deploy separate reader and writer processes with different network and database permissions. Share one authoritative hash database per sstate trust domain. |
+| Configurable roles | Select read-only or read-write behavior per endpoint. Share one authoritative hash database per sstate trust domain. |
 | Separate identity service | Keep the portal and directory checks outside the build request path. Use an existing SAML broker if available. A Rust worker maintains local authorization state. |
 | Compatibility as a release gate | Target BitBake 2.20.0 first and test older clients separately. Reproduce Python behavior in a reference profile. Enforce stricter revocation for managed credentials. |
 
 > **Evidence from the reference implementation**
 >
-> 89 selected Python tests passed. In four client and transport combinations, deleting a user blocked a new login while an open stream still returned a hash. The Rust prototype has yet to pass the full compatibility suite.
+> The original reference run covered 89 selected Python tests. In four client and transport combinations, deleting a user blocked a new login while an open stream still returned a hash. See the [Rust integration inventory](../tests/README.md) for current coverage.
 
-## 2. From SAML login to a working build
+## 2. From SSO login to a working build
 
-The developer signs in through Microsoft Entra ID and receives a personal Hashserv username and a generated password. The Entra password never enters BitBake.
+The developer signs in through the configured SSO provider and receives a personal Hashserv username and a generated password. The SSO password never enters BitBake.
 
 **1 · Authenticate in the browser**
 
-Open the HTTPS portal and select Sign in with Microsoft. Entra authenticates the user with SAML 2.0. A trusted broker such as Keycloak acts as the SAML service provider and passes a verified identity to the Rust portal using OIDC authorization code flow with PKCE. [7–9]
+Open the HTTPS portal and select Sign in with SSO. Use OIDC authorization code flow with PKCE. A SAML broker can provide that OIDC interface to the portal. [7–9]
 
 **2 · Authorize one person and one device**
 
-Require the expected tenant, an enabled account and direct membership of the reader group assigned to this application. Bind the user by tenant ID plus Entra object ID. Use email only for display. Fail issuance if the live entitlement check is inconclusive.
+Check the configured issuer and audience. Bind the user to a signed stable subject and require a current positive entitlement decision. Never link accounts by email.
 
 **3 · Create the credential**
 
-The user names the workstation. The server selects a unique login and fixes its scope to @read. Show the secret once, its exact expiry and two copyable configuration blocks. List other devices, last use and expiry. Allow rotation, individual revocation and Revoke all.
+The user names the workstation. The server selects a unique login and fixes its scope to @read. Show the secret once, its exact expiry and two copyable configuration blocks. List active devices and their expiry. Allow rotation, individual revocation and Revoke all.
 
 ### What the portal supplies
 
@@ -83,7 +83,7 @@ Scope includes the standalone server and its CLI. BitBake’s in-process Python 
 
 ## 3. Revocation must reach open streams
 
-A successful SAML login proves identity at sign-in. Hashserv owns the lifetime of the password it issues and every session authenticated with it. [8, 10]
+Successful login proves identity at sign-in. Hashserv owns the lifetime of the issued token and each connection using it. [8, 10]
 
 ### Enforce access at three points
 
@@ -93,7 +93,7 @@ Accept signed assertions only at the broker. Pin issuer, audience, recipient, de
 
 **2 · Detect loss of access independently of the browser**
 
-Poll Microsoft Graph every 60 seconds for active credential holders. Verify accountEnabled, direct group membership, the group’s app role assignment and the enterprise app’s enabled state. Read all pages. Respect throttling and retry guidance. Optional notifications trigger an earlier check. Never infer removal from a failed or incomplete listing. [11–15]
+Reconcile grants against a SCIM directory or policy service. Check the current account and group policy. Block issuance on incomplete checks, handle throttling and deny stale access. [11–15]
 
 **3 · Revoke atomically and evict every connection**
 
@@ -104,13 +104,13 @@ On confirmed loss, lock the principal, increment its generation, revoke all its 
 | Condition | Enforcement |
 |---|---|
 | Manual revocation | Deny fresh auth from commit. Target eviction within 5 seconds using notifications plus a 5-second local lease. Bound each lease by absolute expiry and freshness. |
-| Directory change | Target 65 seconds plus query and processing time after the change is visible to Graph. Measure from directory change and local commit separately. Replication can delay visibility. |
-| Graph or worker outage | Block issuance. Stop all personal access within 180 seconds of the last complete successful entitlement check, including active streams. Keep CI on its separate service policy. |
-| Token expiry | Start with a 24-hour lifetime. Test the longest build before rollout. Alert before expiry and require a new login to rotate. No automatic renewal using the token itself. |
+| Directory change | Measure provider propagation, time to local commit, and final disconnection on each replica. |
+| Access service or worker outage | Block issuance. Stop personal access when the last successful decision exceeds its 180-second freshness limit. Native accounts remain independent. |
+| Token expiry | Default to 90 days. Configure a whole number of days. Rotation requires a valid portal session and starts a new lifetime. |
 
 > **Where the guarantee ends**
 >
-> Conditional Access changes, session revocation and MFA policy changes can block future logins without changing directory membership. Provide an emergency local kill switch. Revocation cannot withdraw hashes or artifacts already cached on a workstation.
+> Changes to login or MFA policy may block browser access without changing directory membership. Use local revocation for immediate containment. Revocation cannot withdraw cached artifacts.
 
 ## 4. The protocol is stateful
 
@@ -155,7 +155,7 @@ Keep the reference hash tables and add an isolated identity schema. Use a SQLite
 | unihashes_v3 | Unique (method, taskhash). Store unihash and gc_mark. Index unihash for existence queries. Preserve the first mapping for a task even if a later report has different output. |
 | outhashes_v2 | Unique (method, taskhash, outhash). Index (method, outhash). Preserve created, owner, PN, PV, PR, task and outhash_siginfo. Multiple tasks can share an output. |
 | config and users | Preserve current GC mark and legacy username, verifier and permissions. Import only approved identities. Preserve native verifier encoding for migration. |
-| identity.principals | Unique (tenant_id, object_id). Store status, generation, verified_at and last decision. Keep a local deny override independent of directory reconciliation. |
+| hs_grants | Bind the signed subject to the issuer and client. Track authorization status, epoch and freshness. |
 | identity.credentials | Unique username per device or service. Store principal, digest, key version, scope, audience, expiry, issue time, last use and revoked_at. Enforce disjoint managed and legacy names. |
 | identity.events | Durable event ID, actor, principal, credential ID, reason, generation and time. Separate application audit from fast lookup metrics. Never record secret values. |
 
@@ -175,7 +175,7 @@ Use short transactions and consistent locks on output and task keys. Avoid holdi
 
 ## 6. Rust services and Kubernetes boundaries
 
-Build one Cargo workspace. Share protocol and storage code across roles. Deploy one reader and one writer initially, each with its own Kubernetes identity, Service, database role and network policy.
+Use a single binary and shared storage code. Choose one or more server instances, replica counts, connectivity and database permissions independently of SSO.
 
 | Component | Responsibilities and access |
 |---|---|
@@ -183,14 +183,14 @@ Build one Cargo workspace. Share protocol and storage code across roles. Deploy 
 | protocol + core | Serde message types and dynamic extensions for optional metadata. Keep auth, permission checks and hash resolution separate from framing. Support upstream reads, ordered pipelining and backfill. Reject read-only plus upstream at startup. |
 | storage + migrator | SQLx pools for PostgreSQL and SQLite. A dedicated job owns schema changes. Reader pods receive SELECT-only hash access and narrowly scoped credential checks. Writer pods receive only the DML needed for reports. |
 | portal | Axum with server-rendered HTML. Provide sign-in, device list, create, rotate, revoke and revoke-all. Require CSRF-safe POST requests, owner checks and an explicit audit trail. The portal has no write access to hash tables. |
-| directory worker | Use a dedicated workload identity to query Graph. Maintain grants and a revocation outbox. Coalesce checks per principal. Notify by opaque ID only. Recheck durable state after disconnects. [15] |
+| directory worker | Check current entitlement for each active subject. Persist grants and recheck durable state after disconnects. [15] |
 | operator job | A separate internal administrative profile handles GC and native account operations. Use narrowly scoped operator identities, break-glass approval and audit for impersonation. Never grant these rights to build jobs. |
 
 ### Production controls
 
-**Developer path.** Allow TLS WebSocket upgrades only to the read-only endpoint. Keep the browser login on a separate HTTPS host. Avoid redirecting BitBake to SAML. Set anonymous permissions to @none explicitly. Authenticate readers against the managed store and enforce @read even with misconfigured claims.
+**Developer path in the split example.** Expose the managed endpoint over WSS. Keep the portal on a separate HTTPS host. Require authentication and enforce @read for device tokens.
 
-**CI path.** Use private WSS, a dedicated service secret from the CI secret store and @read plus @report. Restrict ingress to approved runner workloads. Reject human credentials on the writer and writer credentials on the reader. Keep the administrative endpoint off developer and runner networks.
+**Publisher path in the split example.** Use private WSS and give each service account @read and @report. On shared endpoints, preserve per-account permissions and review network exposure.
 
 **Secret storage.** Encode 48 random bytes as Base64 with a dot and underscore replacing plus and slash. For managed secrets use a keyed HMAC-SHA-256 verifier with a separate versioned key and constant-time comparison. Isolate the native salted verifier. Disable caching, analytics and request-body logging on issuance pages.
 
@@ -262,7 +262,7 @@ On mapping divergence, unauthorized access or sustained regression, stop Rust wr
 
 ## 9. Evidence and implementation inputs
 
-The source links below pin the implementation used for the study. They also identify the Microsoft and broker documentation behind the proposed identity controls.
+The links below identify the pinned BitBake implementation and applicable SSO and directory standards.
 
 ### Source index   /   select a blue link
 
@@ -272,21 +272,21 @@ The source links below pin the implementation used for the study. They also iden
 4. **Build configuration**  [OE-Core credentials](https://github.com/openembedded/openembedded-core/blob/419c1b0f1ed0e3ce22b1022061f763d007883121/meta/lib/oe/sstatesig.py#L350-L373) · [Signature generator](https://github.com/openembedded/bitbake/blob/7f7ae8cd58993a389adbd130b07ea5de8415d2f9/lib/bb/siggen.py) · [Auto server](https://github.com/openembedded/bitbake/blob/7f7ae8cd58993a389adbd130b07ea5de8415d2f9/lib/bb/cooker.py#L329-L370)
 5. **Storage**  [SQLite](https://github.com/openembedded/bitbake/blob/7f7ae8cd58993a389adbd130b07ea5de8415d2f9/lib/hashserv/sqlite.py) · [SQLAlchemy](https://github.com/openembedded/bitbake/blob/7f7ae8cd58993a389adbd130b07ea5de8415d2f9/lib/hashserv/sqlalchemy.py) · [Yocto deployment guide](https://docs.yoctoproject.org/dev-manual/hashequivserver.html)
 6. **Reference tests**  [Test classes](https://github.com/openembedded/bitbake/blob/7f7ae8cd58993a389adbd130b07ea5de8415d2f9/lib/hashserv/tests.py) · [External runner](https://github.com/openembedded/bitbake/blob/7f7ae8cd58993a389adbd130b07ea5de8415d2f9/lib/hashserv/tests.py#L1861-L1900) · [Yocto versions](https://wiki.yoctoproject.org/wiki/Releases)
-7. **Entra SSO**  [SAML protocol](https://learn.microsoft.com/en-us/entra/identity-platform/single-sign-on-saml-protocol) · [Enterprise app assignment](https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/assign-user-or-group-access-portal)
-8. **Broker**  [Keycloak identity brokering](https://www.keycloak.org/docs/latest/server_admin/index.html#_identity_broker)
+7. **SSO** [OpenID Connect Core](https://openid.net/specs/openid-connect-core-1_0.html)
+8. **Discovery** [OIDC provider metadata](https://openid.net/specs/openid-connect-discovery-1_0.html)
 9. **Web controls**  [OWASP SAML guidance](https://cheatsheetseries.owasp.org/cheatsheets/SAML_Security_Cheat_Sheet.html) · [Secret management](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html)
-10. **Revocation**  [Microsoft Entra access and application sessions](https://learn.microsoft.com/en-us/entra/identity/users/users-revoke-access)
-11. **Account checks**  [Get user](https://learn.microsoft.com/en-us/graph/api/user-get?view=graph-rest-1.0) · [List direct members](https://learn.microsoft.com/en-us/graph/api/group-list-members?view=graph-rest-1.0)
-12. **Application checks**  [Service principal](https://learn.microsoft.com/en-us/graph/api/serviceprincipal-get?view=graph-rest-1.0) · [App role assignments](https://learn.microsoft.com/en-us/graph/api/serviceprincipal-list-approleassignedto?view=graph-rest-1.0)
-13. **Change detection**  [Graph notifications](https://learn.microsoft.com/en-us/graph/api/resources/change-notifications-api-overview?view=graph-rest-1.0) · [Webhook delivery](https://learn.microsoft.com/en-us/graph/change-notifications-delivery-webhooks)
-14. **Rate limits**  [Graph throttling](https://learn.microsoft.com/en-us/graph/throttling)
+10. **Authorization** [Deployment and revocation policy](../deploy/identity.md)
+11. **Account checks** [SCIM core schema](https://www.rfc-editor.org/rfc/rfc7643)
+12. **Directory protocol** [SCIM API](https://www.rfc-editor.org/rfc/rfc7644)
+13. **Bearer tokens** [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750)
+14. **Throttling** [HTTP 429](https://www.rfc-editor.org/rfc/rfc6585#section-4)
 15. **Local enforcement**  [PostgreSQL NOTIFY](https://www.postgresql.org/docs/current/sql-notify.html) · [Kubernetes NetworkPolicy](https://kubernetes.io/docs/concepts/services-networking/network-policies/)
 
 ### Implementation checklist
 
-**Confirm before sprint planning.** Record the exact running BitBake and OE-Core revisions, database engine and schema, network entry points, current account model, namespace policy, longest build, identity broker and Entra application assignment. No live cluster or tenant was inspected.
+**Confirm before deployment.** Record the running BitBake and OE-Core revisions, storage, network entry points, topology, longest build, SSO issuer and access policy.
 
-**Graph consent.** Review read-only application permissions for the worker with IAM. The proposed calls cover users, direct membership and the enterprise application. User.Read.All, GroupMember.ReadBasic.All and Application.Read.All are starting points for review. Verify returned fields, tenant support and subscription privileges before deployment. [11–14]
+**Access permissions.** Review the read-only authorization service credential with the identity team. Check which claims identify the account and test revocation before deployment. [11–14]
 
 **Test kit.** The compatibility directory contains the editable design, RPC matrix, reference runner, reader and writer probe, WSS check and raw results. No upstream source, operational credentials or production data are included.
 
