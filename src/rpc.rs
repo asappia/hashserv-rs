@@ -191,6 +191,9 @@ async fn dispatch(app: &App, user: &mut User, op: &str, d: &Value) -> Result<Val
             Ok(row(m, t, &u))
         }
         "get-stats" | "reset-stats" => {
+            if app.opt.private_stats {
+                user.require(app, "@db-admin")?;
+            }
             let mut stats = app.stats.lock().unwrap();
             let result = stats.snapshot();
             if op == "reset-stats" {

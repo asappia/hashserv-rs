@@ -101,7 +101,11 @@ impl Db {
             })
             .connect(&url)
             .await?;
-        let db = Self { pool, pg, quota: quota::Quota::load()? };
+        let db = Self {
+            pool,
+            pg,
+            quota: quota::Quota::load()?,
+        };
         if !ro && migrate {
             db.migrate().await?;
         }
@@ -317,7 +321,9 @@ impl Db {
             mapping = sqlx::query_scalar::<_, i64>("INSERT INTO unihashes_v3(method,taskhash,unihash,gc_mark) VALUES($1,$2,$3,COALESCE((SELECT value FROM config WHERE name='gc-mark'),'')) ON CONFLICT(method,taskhash) DO NOTHING RETURNING CAST(id AS BIGINT)")
                 .bind(m).bind(t).bind(&winner).fetch_optional(&mut *tx).await?;
         }
-        self.quota.charge(&mut tx, &principal, mapping, output, sizes).await?;
+        self.quota
+            .charge(&mut tx, &principal, mapping, output, sizes)
+            .await?;
         let actual = sqlx::query_scalar::<_, String>(
             "SELECT unihash FROM unihashes_v3 WHERE method=$1 AND taskhash=$2",
         )

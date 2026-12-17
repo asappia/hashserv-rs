@@ -7,13 +7,13 @@
 //! without having to locate every session cookie.
 
 use crate::{
-    auth::{random, verifier},
+    auth::{eq, random, verifier},
     db::{Db, Tx},
     identity::{setting, Challenge, Identity},
 };
 use anyhow::{ensure, Context, Result};
 use axum::{
-    extract::{DefaultBodyLimit, Query, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
@@ -26,6 +26,7 @@ use serde_json::{json, Value};
 use sqlx::Row;
 use std::{
     collections::{HashMap, HashSet},
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -49,7 +50,9 @@ struct Portal {
     ttl: i64,
     admins: HashSet<String>,
     stats: tokio::sync::Mutex<Option<(std::time::Instant, Value)>>,
-    challenges: Mutex<HashMap<String, Challenge>>,
+    challenges: Mutex<Logins>,
+    trusted_proxies: HashSet<IpAddr>,
+    private_stats: bool,
     sessions: Mutex<HashMap<String, Session>>,
 }
 fn now() -> i64 {
@@ -130,7 +133,7 @@ impl Portal {
         ensure!(session.expires > now(), "expired");
         if csrf {
             ensure!(
-                h.get("x-csrf-token").and_then(|v| v.to_str().ok()) == Some(session.csrf.as_str()),
+                valid_csrf(h, &session),
                 "CSRF check failed"
             );
         }
@@ -413,9 +416,12 @@ async fn set_role(
     Ok(Json(json!({"ok":true})))
 }
 async fn stats(State(p): State<Shared>, h: HeaderMap) -> Result<Json<Value>, StatusCode> {
-    p.session(&h, false)
+    let s = p.session(&h, false)
         .await
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    if p.private_stats && !p.admin(&s) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     p.hash_stats()
         .await
         .map(Json)
@@ -433,17 +439,53 @@ fn cookie<'a>(h: &'a HeaderMap, key: &str) -> Option<&'a str> {
 fn set_cookie(key: &str, value: &str, seconds: i64) -> String {
     format!("{key}={value}; Path=/; Max-Age={seconds}; HttpOnly; Secure; SameSite=Lax")
 }
-async fn login(State(p): State<Shared>) -> Result<Response, StatusCode> {
-    let (challenge, url) =
-        p.id.begin()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let id = random();
-    let mut pending = p.challenges.lock().unwrap();
-    pending.retain(|_, c| c.expires > now());
-    if pending.len() >= 4096 {
+/// Keep a separate short rate window even when callbacks consume their state.
+/// Only a peer with no outstanding login may use the final reserve.
+#[derive(Default)]
+struct Logins {
+    pending: HashMap<String, (IpAddr, Challenge)>,
+    starts: HashMap<IpAddr, (i64, usize)>,
+}
+impl Logins {
+    fn admit(&mut self, peer: IpAddr, at: i64) -> bool {
+        self.pending.retain(|_, (_, c)| c.expires > at);
+        self.starts.retain(|_, (start, _)| at < *start + 30);
+        let count = self.pending.values().filter(|(ip, _)| *ip == peer).count();
+        if self.pending.len() >= 4096
+            || (self.pending.len() >= 3584 && count > 0)
+            || count >= 32
+            || (self.starts.len() >= 8192 && !self.starts.contains_key(&peer))
+        {
+            return false;
+        }
+        let (_, used) = self.starts.entry(peer).or_insert((at, 0));
+        if *used >= 32 {
+            return false;
+        }
+        *used += 1;
+        true
+    }
+}
+
+async fn login(
+    State(p): State<Shared>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    h: HeaderMap,
+) -> Result<Response, StatusCode> {
+    let mut peer = addr.ip().to_canonical();
+    if p.trusted_proxies.contains(&peer) {
+        peer = h.get("x-real-ip")
+            .and_then(|x| x.to_str().ok())
+            .and_then(|x| x.parse().ok())
+            .ok_or(StatusCode::BAD_REQUEST)?;
+    }
+    let mut logins = p.challenges.lock().unwrap();
+    if !logins.admit(crate::limits::source(peer), now()) {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-    pending.insert(id.clone(), challenge);
+    let (challenge, url) = p.id.begin().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let id = random();
+    logins.pending.insert(id.clone(), (crate::limits::source(peer), challenge));
     Ok((
         [("set-cookie", set_cookie("__Host-hs-login", &id, 300))],
         Redirect::to(&url),
@@ -462,8 +504,8 @@ async fn callback(
 ) -> Result<Response, StatusCode> {
     let deny = StatusCode::FORBIDDEN;
     let key = cookie(&h, "__Host-hs-login").ok_or(deny)?;
-    let c = p.challenges.lock().unwrap().remove(key).ok_or(deny)?;
-    if c.expires <= now() || c.state != q.state {
+    let (_, c) = p.challenges.lock().unwrap().pending.remove(key).ok_or(deny)?;
+    if c.expires <= now() || !eq(&c.state, &q.state) {
         return Err(deny);
     }
     let subject = p.id.exchange(&c, &q.code).await.map_err(|_| deny)?;
@@ -527,12 +569,17 @@ async fn change(
         .map(Json)
         .map_err(|_| StatusCode::FORBIDDEN)
 }
+fn valid_csrf(h: &HeaderMap, session: &Session) -> bool {
+    h.get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| eq(v, &session.csrf))
+}
 async fn logout(State(p): State<Shared>, h: HeaderMap) -> Result<Response, StatusCode> {
     let id = cookie(&h, "__Host-hs").ok_or(StatusCode::UNAUTHORIZED)?;
     let mut sessions = p.sessions.lock().unwrap();
     if sessions
         .get(id)
-        .is_some_and(|s| h.get("x-csrf-token").is_some_and(|v| v == s.csrf.as_str()))
+        .is_some_and(|s| valid_csrf(&h, s))
     {
         sessions.remove(id);
         return Ok((
@@ -579,7 +626,7 @@ fn sync_period(value: Option<&str>, age: i64) -> Result<Duration> {
 }
 
 /// Start the portal HTTP service and periodically reconcile access grants.
-pub async fn serve(db: Db, addr: &str, age: i64) -> Result<()> {
+pub async fn serve(db: Db, addr: &str, age: i64, private_stats: bool) -> Result<()> {
     let endpoint = setting("HS_BITBAKE_ENDPOINT")?;
     validate_endpoint(&endpoint)?;
     let ttl = token_ttl_seconds(
@@ -599,6 +646,11 @@ pub async fn serve(db: Db, addr: &str, age: i64) -> Result<()> {
         )
         .context("HS_ADMIN_SUBJECTS must be a JSON array of OIDC subjects")?,
         stats: tokio::sync::Mutex::default(),
+        private_stats,
+        trusted_proxies: serde_json::from_str(
+            &std::env::var("HS_TRUSTED_PROXY_IPS").unwrap_or_else(|_| "[]".into()),
+        )
+        .context("invalid trusted proxy IP list")?,
         challenges: Mutex::default(),
         sessions: Mutex::default(),
     });
@@ -614,7 +666,7 @@ pub async fn serve(db: Db, addr: &str, age: i64) -> Result<()> {
     let routes = routes(p);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!("{}", listener.local_addr()?);
-    axum::serve(listener, routes)
+    axum::serve(listener, routes.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(crate::shutdown())
         .await?;
     Ok(())

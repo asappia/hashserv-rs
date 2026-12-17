@@ -180,7 +180,7 @@ impl Identity {
         rules.leeway = 10;
         let v = decode::<Value>(token, &key, &rules)?.claims;
         let now = Utc::now().timestamp();
-        ensure!(v["nonce"] == c.nonce, "invalid nonce");
+        ensure!(v["nonce"].as_str().is_some_and(|v| crate::auth::eq(v, &c.nonce)), "invalid nonce");
         if v.get("azp").is_some() || v["aud"].as_array().is_some_and(|a| a.len() > 1) {
             ensure!(v["azp"] == self.client, "invalid authorized party");
         }

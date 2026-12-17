@@ -58,6 +58,8 @@ async fn portal() -> Result<(Shared, Arc<AtomicBool>)> {
         ttl: token_ttl_seconds(Some("100"), None)?,
         admins: HashSet::from(["admin".to_owned()]),
         stats: Default::default(),
+        private_stats: false,
+        trusted_proxies: Default::default(),
         challenges: Default::default(),
         sessions: Default::default(),
     };
@@ -89,6 +91,7 @@ async fn request(p: &Shared, h: &HeaderMap, path: &str, body: Value) -> Result<R
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))?
     };
+    req.extensions_mut().insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>()?));
     req.headers_mut().extend(h.clone());
     Ok(routes(p.clone()).oneshot(req).await?)
 }
@@ -257,7 +260,7 @@ async fn login_consumes_state_once_and_logout_needs_the_session_csrf_token() -> 
     h.insert("cookie", format!("{pending}; __Host-hs=old").parse()?);
     let state = {
         let challenges = p.challenges.lock().unwrap();
-        let c = &challenges[cookie(&h, "__Host-hs-login").unwrap()];
+        let c = &challenges.pending[cookie(&h, "__Host-hs-login").unwrap()].1;
         sign(claims(c))?;
         c.state.clone()
     };
@@ -409,5 +412,56 @@ async fn expired_sessions_and_stale_grants_cannot_issue_credentials() -> Result<
     let fresh = session(&p, "dev").await?;
     let view = api(&p, &fresh, DEVICES, Value::Null).await?;
     assert_eq!(view["devices"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn login_capacity_is_fair_and_forwarding_requires_a_trusted_peer() -> Result<()> {
+    let (mut p, _) = portal().await?;
+    let start = |index: u16| {
+        let mut h = HeaderMap::new();
+        h.insert("x-real-ip", format!("192.0.2.{index}").parse().unwrap());
+        h
+    };
+    for i in 1..=32 {
+        let r = request(&p, &start(i), "/login", Value::Null).await?;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    }
+    let denied = request(&p, &start(33), "/login", Value::Null).await?;
+    assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+    let peer = "127.0.0.1".parse()?;
+    Arc::get_mut(&mut p).unwrap().trusted_proxies.insert(peer);
+    let other = request(&p, &start(34), "/login", Value::Null).await?;
+    assert_eq!(other.status(), StatusCode::SEE_OTHER);
+    let mut logins = p.challenges.lock().unwrap();
+    assert_eq!(logins.pending.len(), 33);
+    assert!(logins.admit(peer, now() + 301));
+    assert!(logins.pending.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_inventory_and_csrf_failure_responses_are_consistent() -> Result<()> {
+    let (mut p, _) = portal().await?;
+    Arc::get_mut(&mut p).unwrap().private_stats = true;
+    let h = session(&p, "reader").await?;
+    let admin = session(&p, "admin").await?;
+    let denied = request(&p, &h, "/api/stats", Value::Null).await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(api(&p, &admin, "/api/stats", Value::Null).await?["mappings"], 0);
+    let mut lengths = vec![];
+    for i in [0, 32, 63] {
+        let mut wrong = h.clone();
+        let mut token = h["x-csrf-token"].as_bytes().to_vec();
+        token[i] = if token[i] == b'x' { b'y' } else { b'x' };
+        wrong.insert("x-csrf-token", token.try_into()?);
+        for path in ["/logout", DEVICES] {
+            let response = request(&p, &wrong, path, json!({"action":"revoke-all"})).await?;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            lengths.push(to_bytes(response.into_body(), 1024).await?.len());
+        }
+    }
+    assert!(lengths.iter().all(|n| *n == lengths[0]));
+    p.session(&h, true).await?;
     Ok(())
 }

@@ -118,6 +118,8 @@ struct Options {
     login_seconds: u64,
     #[arg(long, env = "HS_INFLIGHT_BYTES", default_value = "50331648")]
     inflight_bytes: usize,
+    #[arg(long, env = "HS_PRIVATE_STATS", value_parser = clap::builder::BoolishValueParser::new())]
+    private_stats: bool,
     #[arg(long, env = "HS_METRICS_BIND")]
     metrics_bind: Option<String>,
     #[arg(long)]
@@ -424,7 +426,7 @@ async fn run(opt: Options) -> Result<()> {
             !opt.read_only && !opt.migrate_only && opt.admin_user.is_none(),
             "portal needs a separate process"
         );
-        return portal::serve(db, addr, opt.max_staleness).await;
+        return portal::serve(db, addr, opt.max_staleness, opt.private_stats).await;
     }
     let app = App::new(db, opt, anon, key);
     if let (Some(n), Some(p)) = (&app.opt.admin_user, &app.opt.admin_password) {

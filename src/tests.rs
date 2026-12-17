@@ -240,6 +240,9 @@ async fn pings_do_not_extend_the_login_deadline() -> Result<()> {
     tokio::task::yield_now().await;
     assert!(client.recv().await.is_err());
     assert_eq!(server.slots.available_permits(), server.opt.max_connections);
-    assert_eq!(server.inflight.available_permits(), server.opt.inflight_bytes);
+    assert_eq!(
+        server.inflight.available_permits(),
+        server.opt.inflight_bytes
+    );
     Ok(())
 }
