@@ -25,11 +25,11 @@ The library’s `Store` models the equivalence rules without network or SQL depe
 
 ## Generate the references locally
 
-Run the commands in the repository root. The library and binary both resolve to `hashserv_rs`, so separate output directories keep their indexes independent.
+Run the library command from the repository root. Use the site build for the full reference. The library and binary both resolve to `hashserv_rs`. The build creates a temporary server-only manifest with the same dependencies and lockfile so Cargo can document the original server source independently.
 
 ```sh
 cargo doc --locked --no-deps --lib --target-dir target/model
-cargo rustdoc --locked --bin hashserv-rs --target-dir target/server -- --document-private-items
+bash docs/build.sh
 ```
 
 See the [site build instructions](https://github.com/asappia/hashserv-rs/blob/main/docs/README.md) for the complete guide and browser checks.

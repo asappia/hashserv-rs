@@ -1,9 +1,6 @@
 site_name: hashserv-rs
 site_description: BitBake hash equivalence in Rust. Connect a build, manage personal credentials or operate a shared hash server.
 site_url: https://asappia.github.io/hashserv-rs/
-repo_url: https://github.com/asappia/hashserv-rs
-repo_name: asappia/hashserv-rs
-edit_uri: ""
 copyright: Copyright © 2026 Alessandro Sappia · <a href="https://github.com/asappia/hashserv-rs/blob/main/LICENSE">GPL-2.0-only</a>
 docs_dir: target/guide-src
 site_dir: target/site
@@ -59,3 +56,4 @@ nav:
       - BitBake RPCs: protocol.md
       - Rust documentation: rust.md
       - Testing and coverage: tests/index.md
+      - Source on GitHub: https://github.com/asappia/hashserv-rs

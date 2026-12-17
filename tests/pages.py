@@ -48,6 +48,8 @@ def check(browser, base, width):
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.on("response", lambda r: errors.append(r.url) if r.status >= 400 else None)
+    page.on("request", lambda r: errors.append(r.url) if not r.url.startswith(base)
+            and r.url.startswith(("http:", "https:")) else None)
     for route in pages + references:
         response = page.goto(base + route)
         assert response.ok, route

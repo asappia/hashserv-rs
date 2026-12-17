@@ -32,6 +32,7 @@
   color:#fff;
   letter-spacing:-.045em;
 }
+.md-typeset .intro .headerlink { display:none }
 .md-typeset .intro p { max-width:44rem; margin:.6rem 0 0 }
 .md-typeset .kicker {
   color:#76efd9;
@@ -44,7 +45,8 @@
 .md-typeset .intro .md-button--primary,
 .md-typeset .intro .md-button:hover,
 .md-typeset .intro .md-button:focus { color:#102b37; background:#76efd9; border-color:#76efd9 }
-.md-typeset .grid.cards > ul > li { border-radius:.5rem; padding:1.05rem 1.2rem }
+.md-typeset .grid.cards > ul > li { display:flex; flex-direction:column; border-radius:.5rem; padding:1.05rem 1.2rem }
+.md-typeset .grid.cards > ul > li > p:last-child { margin-top:auto }
 .md-typeset .grid.cards strong { font-size:1.075em }
 .md-typeset .grid.cards a { font-weight:650 }
 .md-typeset img[src*="screens/"] {
