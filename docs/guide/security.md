@@ -33,8 +33,8 @@ Use the following Helm values under `limits` or set the corresponding environmen
 | `tokenChangesPerMinute` | `HS_TOKEN_CHANGES_PER_MINUTE` | 30 | Successful lifecycle operations per subject in a 60-second window |
 | `deviceRows` | `HS_DEVICE_ROWS` | 128 | Device records per subject, including inactive credentials |
 | `auditRows` | `HS_AUDIT_ROWS` | 4096 | Detailed portal events retained in the database per subject |
-| `maxPendingHandshakes` | `HS_MAX_PENDING_HANDSHAKES` | 64 | WebSocket handshakes per replica, including anonymous access |
-| `maxPendingHandshakesPerIp` | `HS_MAX_PENDING_HANDSHAKES_PER_IP` | 16 | WebSocket handshakes per attributed source |
+| `maxPendingHandshakes` | `HS_MAX_PENDING_HANDSHAKES` | 256 | WebSocket handshakes per replica, including anonymous access |
+| `maxPendingHandshakesPerIp` | `HS_MAX_PENDING_HANDSHAKES_PER_IP` | 128 | WebSocket handshakes per attributed source |
 | `maxPendingProxyHandshakes` | `HS_MAX_PENDING_PROXY_HANDSHAKES` | 32 | WebSocket upgrades through trusted proxies awaiting attribution |
 | `handshakeTimeoutSeconds` | `HS_HANDSHAKE_TIMEOUT_SECONDS` | 10 | TLS, upgrade and BitBake greeting together, 1–300 seconds |
 | `pendingPerIp` | `HS_PENDING_PER_IP` | 16 | Concurrent pending logins per attributed IPv4 address or IPv6 /64 |
@@ -47,7 +47,7 @@ Use the following Helm values under `limits` or set the corresponding environmen
 | `totalRows` | `HS_TOTAL_ROWS` | 5000000 | Rows across writers in the database |
 | `privateStats` | `HS_PRIVATE_STATS` | false | Restrict inventory to portal admins and RPC statistics to database admins |
 
-**Connections.** On endpoints requiring authentication, at most one quarter of connection capacity is pending, with a minimum of one and a maximum of 64. A network source can occupy at most half this pool, rounded down with a minimum of one. Unix sockets share the process pool. Pings cannot refresh the deadline. Handshakes use the shorter of the handshake and login deadlines. WebSockets take a session slot only after the BitBake greeting. Both handshake pools are capped at `maxConnections`. Allow for these additional sockets in the process file descriptor limit. Explicit anonymous grants authorize service from the start. Use them only in a trusted environment.
+**Connections.** On endpoints requiring authentication, at most one quarter of connection capacity is pending, with a minimum of one and a maximum of 64. A network source can occupy at most half this pool, rounded down with a minimum of one. Unix sockets share the process pool. Pings cannot refresh the deadline. Handshakes use the shorter of the handshake and login deadlines. WebSockets take a session slot only after the BitBake greeting. The defaults allow the upstream burst of 100 anonymous WebSocket clients on one host. Authenticated endpoints also enforce the smaller pending login pool. Both handshake pools are capped at `maxConnections`. Allow for these additional sockets in the process file descriptor limit. Explicit anonymous grants authorize service from the start. Use them only in a trusted environment.
 
 Once admitted, a principal can use at most half the connection slots and a source at most three quarters, with a minimum of one each. A managed user shares a single allowance across devices. Source limits group IPv6 by /64. A proxied WebSocket upgrade has a separate short-lived cap until the original source is known. Account and source leases last until disconnect. A ping cannot extend the absolute session lifetime. Reconnect with the existing credential while it remains valid. Device credentials still default to 90 days.
 
