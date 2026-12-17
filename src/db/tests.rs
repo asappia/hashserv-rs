@@ -157,3 +157,45 @@ async fn usage_counts_distinguish_mappings_from_output_rows() -> Result<()> {
     assert_eq!(stats["usage"]["users"]["rows"], 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn quota_is_atomic_and_reclaimed_by_maintenance() -> Result<()> {
+    let mut db = database().await?;
+    db.quota.rows = 2;
+    let first = report("one", "out", &"a".repeat(64));
+    let next = report("two", "out", &"b".repeat(64));
+    db.record(&first, None, None, false).await?;
+    db.record(&first, None, None, false).await?;
+    let error = db.record(&next, None, None, false).await.unwrap_err();
+    assert!(error.to_string().contains("storage quota exceeded"));
+    assert!(db.full("m", "two", false, false).await?.is_null());
+    assert!(db.get("m", "two").await?.is_none());
+    let count = "SELECT records FROM hs_usage WHERE principal='total'";
+    assert_eq!(sqlx::query_scalar::<_, i64>(count).fetch_one(&db.pool).await?, 2);
+    db.maintenance("remove", &json!({"where":{"taskhash":"one"}})).await?;
+    db.record(&next, None, None, false).await?;
+    assert_eq!(db.get("m", "two").await?.unwrap(), "b".repeat(64));
+    Ok(())
+}
+
+#[tokio::test]
+async fn quota_counts_utf8_bytes_and_rolls_back_a_global_rejection() -> Result<()> {
+    let mut db = database().await?;
+    let mut data = report("one", "out", &"a".repeat(64));
+    data["outhash_siginfo"] = json!("é".repeat(20));
+    db.quota.report = 40;
+    assert!(db.record(&data, None, None, false).await.is_err());
+    db.quota.report = 200;
+    let (mapping, output) = db.quota.check(&data, None)?;
+    db.quota.total_bytes = mapping + output - 1;
+    assert!(db.record(&data, None, None, false).await.is_err());
+    for name in ["hs_charges", "hs_usage", "unihashes_v3", "outhashes_v2"] {
+        let sql = format!("SELECT COUNT(*) FROM {name}");
+        assert_eq!(sqlx::query_scalar::<_, i64>(&sql).fetch_one(&db.pool).await?, 0);
+    }
+    db.quota.total_bytes += 1;
+    db.record(&data, None, None, false).await?;
+    data["taskhash"] = json!("a".repeat(1025));
+    assert!(db.check_report(&data, None).is_err());
+    Ok(())
+}

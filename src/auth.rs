@@ -38,7 +38,7 @@ fn hash(salt: &str, secret: &str) -> String {
         .finalize();
     format!("sha256:{salt}:{digest:x}")
 }
-fn native_hash(secret: &str) -> String {
+pub(crate) fn native_hash(secret: &str) -> String {
     hash(&format!("{:016x}", OsRng.next_u64()), secret)
 }
 /// Verify a BitBake native credential using the salt stored with the digest.
@@ -57,7 +57,7 @@ pub fn verifier(key: &[u8], username: &str, secret: &str) -> String {
     mac.update(secret.as_bytes());
     STANDARD.encode(mac.finalize().into_bytes())
 }
-fn eq(x: &str, y: &str) -> bool {
+pub(crate) fn eq(x: &str, y: &str) -> bool {
     bool::from(x.as_bytes().ct_eq(y.as_bytes()))
 }
 /// Validate and deduplicate the permission list. The `@none` marker grants nothing.
@@ -110,30 +110,32 @@ impl User {
     }
     /// Acquire the same grant lock as issuance, rotation, revocation and role
     /// changes. Recheck the verifier after waiting for any upstream response.
-    pub async fn check_write(&self, tx: &mut crate::db::Tx<'_>, pg: bool, age: i64) -> Result<()> {
+    pub async fn check_write(&self, tx: &mut crate::db::Tx<'_>, pg: bool, age: i64) -> Result<String> {
         if !self.managed {
-            return Ok(());
+            return Ok(match self.name.as_deref() {
+                Some(name) => format!("native:{name}"),
+                None => "anonymous".into(),
+            });
         }
         let name = self.name.as_deref().unwrap_or_default();
         if pg {
             sqlx::query("SELECT g.id FROM hs_grants g JOIN hs_devices d ON g.subject=d.subject WHERE d.username=$1 FOR SHARE OF g")
                 .bind(name).fetch_one(&mut **tx).await?;
         }
-        let row = Self::device(tx, name, age).await?;
-        ensure!(
-            row.is_some_and(|(stamp, write)| write && eq(&stamp, &self.stamp)),
-            "write access revoked"
-        );
-        Ok(())
+        let Some((stamp, write, subject)) = Self::device(tx, name, age).await? else {
+            anyhow::bail!("write access revoked")
+        };
+        ensure!(write && eq(&stamp, &self.stamp), "write access revoked");
+        Ok(format!("managed:{subject}"))
     }
     async fn device(
         conn: &mut sqlx::AnyConnection,
         name: &str,
         age: i64,
-    ) -> Result<Option<(String, bool)>> {
+    ) -> Result<Option<(String, bool, String)>> {
         let now = Utc::now().timestamp();
         let row = sqlx::query(
-            "SELECT d.verifier, CASE WHEN p.subject IS NOT NULL AND w.username IS NOT NULL
+            "SELECT d.verifier,d.subject, CASE WHEN p.subject IS NOT NULL AND w.username IS NOT NULL
              THEN 'write' ELSE 'read' END AS scope
              FROM hs_devices d JOIN hs_grants g ON d.subject=g.subject
              LEFT JOIN hs_publishers p ON p.subject=d.subject
@@ -151,13 +153,17 @@ impl User {
         Ok(Some((
             r.try_get("verifier")?,
             r.try_get::<String, _>("scope")? == "write",
+            r.try_get("subject")?,
         )))
     }
+    fn uses_device(app: &App, name: &str) -> bool {
+        app.opt.managed_only || (app.opt.mixed_auth && name.starts_with("dev-"))
+    }
     async fn find(app: &App, name: &str) -> Result<Option<Self>> {
-        if app.opt.managed_only || (app.opt.mixed_auth && name.starts_with("dev-")) {
+        if Self::uses_device(app, name) {
             let mut conn = app.db.pool.acquire().await?;
             let device = Self::device(&mut conn, name, app.opt.max_staleness).await?;
-            Ok(device.map(|(stamp, write)| Self {
+            Ok(device.map(|(stamp, write, _)| Self {
                 name: Some(name.into()),
                 perms: if write && !app.opt.read_only {
                     vec!["@read".into(), "@report".into()]
@@ -200,18 +206,20 @@ impl User {
     pub async fn authenticate(&mut self, app: &App, d: &Value) -> Result<Value> {
         let name = field(d, "username")?;
         let secret = field(d, "token")?;
-        if let Some(u) = Self::find(app, name).await? {
-            let valid = if u.managed {
-                eq(&verifier(&app.key, name, secret), &u.stamp)
-            } else {
-                verify_native(&u.stamp, secret)
-            };
-            if valid {
-                *self = u;
-                return Ok(json!({"result":true,"username":name,"permissions":self.perms}));
-            }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let account = Self::find(app, name).await?;
+        let stamp = account.as_ref().map(|u| u.stamp.as_str());
+        let valid = if Self::uses_device(app, name) {
+            eq(&verifier(&app.key, name, secret), stamp.unwrap_or(&app.dummy_managed))
+        } else {
+            verify_native(stamp.unwrap_or(&app.dummy_native), secret)
+        };
+        if let Some(u) = account.filter(|_| valid) {
+            *self = u;
+            return Ok(json!({"result":true,"username":name,"permissions":self.perms}));
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Include the lookup and verifier in BitBake's failure delay.
+        tokio::time::sleep_until(deadline).await;
         anyhow::bail!("Unable to authenticate as {}", name)
     }
     /// Handle the native account RPCs. Device owners rotate secrets through the portal.

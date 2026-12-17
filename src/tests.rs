@@ -222,3 +222,24 @@ async fn portal_cannot_run_inside_a_migration_process() -> Result<()> {
     assert_eq!(err.to_string(), "portal needs a separate process");
     Ok(())
 }
+
+#[tokio::test]
+async fn pings_do_not_extend_the_login_deadline() -> Result<()> {
+    let server = app(&["--login-seconds", "5"]).await?;
+    tokio::time::pause();
+    let (io, peer) = tokio::io::duplex(4096);
+    spawn(server.clone(), io, false, None, None);
+    let mut client = Wire::accept(peer, false).await?;
+    client.send("OEHASHEQUIV 1.1").await?;
+    client.send("").await?;
+    for _ in 0..2 {
+        client.write(&json!({"ping":null})).await?;
+        assert_eq!(client.read().await?["alive"], true);
+        tokio::time::advance(Duration::from_secs(3)).await;
+    }
+    tokio::task::yield_now().await;
+    assert!(client.recv().await.is_err());
+    assert_eq!(server.slots.available_permits(), server.opt.max_connections);
+    assert_eq!(server.inflight.available_permits(), server.opt.inflight_bytes);
+    Ok(())
+}
