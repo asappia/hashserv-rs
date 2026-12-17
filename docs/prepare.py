@@ -19,7 +19,7 @@ for name in ("1440-login", "1440-create", "1440-devices", "390-devices",
 # Keep operational instructions and public sample configuration in one place.
 for name in ("identity.md", "single-values.yaml", "portal-values.yaml", "mixed-values.yaml",
              "personal-values.yaml", "split-values.yaml", "external-values.yaml",
-             "grants.sql", "dashboard.json"):
+             "grants.sql", "dashboard.json", "aks-ingress.yaml", "aks-traefik.yaml"):
     path = Path("deploy") / name
     (stage / path).parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(path, stage / path)

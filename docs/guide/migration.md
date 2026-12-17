@@ -38,7 +38,7 @@ For a legacy `unihashes_v2` table, compare its original count with `unihashes_v3
 
 ## 3. Apply the schema once per database
 
-Build the version you intend to deploy with the [build instructions](quickstart.md#build-and-start). The commands below assume `hashserv-rs` is on your PATH. Run the 1.0.1 executable as the schema owner in a clean environment. Use a writable connection. Choose **one** of the following examples and replace the paths or host with your own.
+Build the version you intend to deploy with the [build instructions](quickstart.md#build-and-start). The commands below assume `hashserv-rs` is on your PATH. Run the matching executable as the schema owner in a clean environment. Use a writable connection. Choose **one** of the following examples and replace the paths or host with your own.
 
 ```sh
 # SQLite. Fail early if the configured file does not exist.

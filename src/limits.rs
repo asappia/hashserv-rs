@@ -409,6 +409,34 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_network_leaves_room_for_another_source() -> io::Result<()> {
+        let accounts = Accounts::new(4, 2, 100);
+        let pool = Arc::new(Semaphore::new(100));
+        let make = |ip: &str, name: &str| -> io::Result<Budget> {
+            let budget = Budget::new(pool.clone(), false);
+            budget.bind_source(&accounts, ip.parse().unwrap())?;
+            budget.assign(&accounts, name.into())?;
+            Ok(budget)
+        };
+        let a = make("2001:db8::1", "a")?;
+        let b = make("2001:db8::2", "b")?;
+        let c = make("2001:db8::3", "c")?;
+        assert!(make("2001:db8::4", "d").is_err());
+        a.charge(40)?;
+        b.processing(35)?;
+        assert!(c.charge(1).is_err());
+        let other = make("2001:db8:1::1", "d")?;
+        other.charge(25)?;
+        drop(a);
+        let again = make("2001:db8::4", "e")?;
+        again.charge(40)?;
+        drop((b, c, other, again));
+        assert_eq!(pool.available_permits(), 100);
+        assert!(accounts.entries.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn upgrading_tickets_preserves_capacity_and_time() -> io::Result<()> {
         let a = Admission::new(16, 1, Duration::from_secs(10));
         let mut one = a.admit(None).unwrap();

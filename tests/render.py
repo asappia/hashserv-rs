@@ -68,8 +68,8 @@ routes = str(next(d for d in resources("split") if d["kind"] == "Ingress"))
 assert "demo-hashserv-developers" in routes and "automation" not in routes
 
 # The container tested in kind must be selectable by digest everywhere.
-with open("charts/hashserv-rs/Chart.yaml") as chart:
-    release = yaml.safe_load(chart)["appVersion"]
+with open("charts/hashserv-rs/values.yaml") as values:
+    release = yaml.safe_load(values)["image"]["tag"]
 for profile in ("portal", "digest", "migrate"):
     suffix = ":" + release if profile == "portal" else "@sha256:" + "a" * 64
     seen = set()
@@ -92,8 +92,10 @@ for profile in ("internal", "external", "portalonly", "aks-ingress", "aks-traefi
     policies = {obj["metadata"]["name"]: obj["spec"]["ingress"][0]
                 for obj in manifests if obj["kind"] == "NetworkPolicy"}
     for key, spec in deployments(profile).items():
-        rule = policies["demo-hashserv-" + key]
-        assert all(port["port"] != 9090 for port in rule["ports"])
+        name = "demo-hashserv-" + key
+        if name in policies:
+            assert all(port["port"] != 9090 for port in policies[name]["ports"])
+            assert policies[name]["from"]
         container = spec["template"]["spec"]["containers"][0]
         assert "--metrics-bind=127.0.0.1:9090" in container["args"]
         for probe, path in (("readinessProbe", "ready"), ("livenessProbe", "live")):
@@ -103,7 +105,9 @@ for profile in ("internal", "external", "portalonly", "aks-ingress", "aks-traefi
         if not profile.startswith("aks-") or key == "writer":
             if key == "writer":
                 assert "HS_TRUSTED_PROXY_IPS" not in env
+                assert name not in policies
             continue
+        rule = policies[name]
         assert env["HS_PROXY_HEADER"] == "x-forwarded-for"
         if profile == "aks-traefik":
             assert rule["from"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"] == "traefik"

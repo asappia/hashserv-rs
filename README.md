@@ -4,7 +4,7 @@
 
 [Documentation](https://asappia.github.io/hashserv-rs/) · [Illustrated token guide](https://asappia.github.io/hashserv-rs/tokens/) · [Server internals](https://asappia.github.io/hashserv-rs/api/hashserv_rs/) · [Library API](https://asappia.github.io/hashserv-rs/api/hashserv_model/)
 
-Rust hash equivalence server for BitBake. Version 1.0.1 targets the [26 RPCs](compat/Protocol_matrix.csv) of OEHASHEQUIV 1.1 in BitBake 2.20.0. Run one server or a set of independently scaled endpoints. Use native accounts alone or add an SSO portal that issues a scoped credential for each device.
+Rust hash equivalence server for BitBake. Version 1.0.2 targets the [26 RPCs](compat/Protocol_matrix.csv) of OEHASHEQUIV 1.1 in BitBake 2.20.0. Run one server or a set of independently scaled endpoints. Use native accounts alone or add an SSO portal that issues a scoped credential for each device.
 
 ```mermaid
 flowchart TD
@@ -24,7 +24,7 @@ Choose the topology that fits the deployment. The Helm chart includes examples f
 The [GHCR package](https://github.com/asappia/hashserv-rs/pkgs/container/hashserv-rs) runs the optimized binary in a Debian 13 distroless container as UID 65532. CI tests the same Linux amd64 image in kind before publishing. See the [image tags and Helm digest settings](deploy/README.md#container-image).
 
 ```sh
-docker run --rm --read-only ghcr.io/asappia/hashserv-rs:1.0.1 --version
+docker run --rm --read-only ghcr.io/asappia/hashserv-rs:main --version
 ```
 
 ## Personal access
@@ -67,9 +67,9 @@ For stock BitBake clients, this is a **drop-in server replacement** when you pre
 
 [Follow the Python-to-Rust migration guide](docs/guide/migration.md) for SQLite, PostgreSQL, Helm, access checks and rollback. With `BB_HASHSERVE = "auto"`, BitBake still runs its own local server.
 
-## Upgrading to 1.0.1
+## Upgrading to 1.0.2
 
-Read the [resource limits and migration notes](docs/guide/security.md) before switching writers. The release introduces two accounting tables, per-process login and receive limits, and configurable quotas shared by all writers. The BitBake service still accepts OEHASHEQUIV 1.1 with the existing client credentials.
+Read the [resource limits and migration notes](docs/guide/security.md) before switching writers. Migrate the database, reapply the portal grants on external PostgreSQL and configure the actual [AKS ingress or Traefik sources](deploy/README.md#aks-ingress). Health probes now use the pod loopback interface. Connection limits apply across devices owned by one identity. The BitBake service still accepts OEHASHEQUIV 1.1 with the existing client credentials.
 
 ## Verification and compatibility limits
 

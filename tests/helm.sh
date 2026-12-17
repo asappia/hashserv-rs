@@ -33,7 +33,18 @@ done
 if helm template bad "$chart" -f deploy/portal-values.yaml --set ingress.clientHeader=forwarded >/dev/null 2>&1; then exit 1; fi
 python3 tests/render.py
 if helm template bad "$chart" --set postgresql.mode=external >/dev/null 2>&1; then exit 1; fi
-helm package "$chart" -d target
+# Ship the tested revision in main artifacts, even before a stable tag exists.
+if [[ "${GITHUB_EVENT_NAME:-}" == push && "${GITHUB_REF:-}" == refs/heads/main ]]; then
+  [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+  stage=$(mktemp -d)
+  cp -R "$chart" "$stage/hashserv-rs"
+  sed -i -E 's/^  tag: .*/  tag: "sha-'"$GITHUB_SHA"'"/' "$stage/hashserv-rs/values.yaml"
+  helm package "$stage/hashserv-rs" -d target
+  helm show values target/hashserv-rs-*.tgz | grep -Fx '  tag: "sha-'"$GITHUB_SHA"'"'
+  rm -r "$stage"
+else
+  helm package "$chart" -d target
+fi
 if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
   docker load -i target/hashserv-rs.tar
 else

@@ -32,18 +32,19 @@ No passwords are committed in values. Replace example hostnames and mount creden
 
 ## Container image
 
-The chart defaults to `ghcr.io/asappia/hashserv-rs:1.0.1` for Linux amd64. Use a registry pull secret under `imagePullSecrets` if the package requires authentication. Verify the target Kubernetes context before installing.
+The development checkout follows `ghcr.io/asappia/hashserv-rs:main` for Linux amd64. The Helm package from a successful main CI run selects its own `sha-<full commit>`. In production pin the verified digest and upgrade the image, schema and chart together. Use a registry pull secret under `imagePullSecrets` if the package requires authentication. Verify the target Kubernetes context before installing.
 
 ```sh
 export IMAGE_REPO=ghcr.io/asappia/hashserv-rs
-docker pull "$IMAGE_REPO:1.0.1"
-docker run --rm --read-only "$IMAGE_REPO:1.0.1" --version
-docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE_REPO:1.0.1"
+export IMAGE_TAG=sha-$(git rev-parse HEAD)  # use a successful main build
+docker pull "$IMAGE_REPO:$IMAGE_TAG"
+docker run --rm --read-only "$IMAGE_REPO:$IMAGE_TAG" --version
+docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE_REPO:$IMAGE_TAG"
 ```
 
 For reproducible deployments, copy the `sha256:…` part after the `@` into `image.digest`. A non-empty digest overrides `image.tag` in all services and migration containers. Clear it explicitly when changing back to a tag.
 
-The runtime uses a pinned Debian 13 distroless CC base, CA certificates and UID/GID 65532. No shell or package manager is included. Pass server options directly. Use the HTTP probes, Kubernetes logs or an authorized debug container for diagnostics. For SQLite in a standalone container, mount a writable data directory for UID 65532 and set an explicit database path.
+The runtime uses a pinned Debian 13 distroless CC base, CA certificates and UID/GID 65532. No shell or package manager is included. Pass server options directly. Use the built-in exec probes, Kubernetes logs or an authorized debug container for diagnostics. For SQLite in a standalone container, mount a writable data directory for UID 65532 and set an explicit database path.
 
 ### Publication policy
 
@@ -53,10 +54,10 @@ CI builds the optimized binary and packages it once. It checks the entrypoint an
 |---|---|
 | `sha-<full commit>` | Source revision in a successful main or stable release run |
 | `main` | Rolling build from the default branch |
-| `1.0.1` | Stable version matching a Git tag and the binary inputs in that release |
+| `X.Y.Z` | Stable version matching a Git tag and the binary inputs in that release |
 | `latest` | Alias updated on publication of a new stable version |
 
-The release tag predates the container workflow. To fill a missing version, CI compares the Cargo files, Rust source, embedded assets, grants and license with the Git tag. Existing version tags are preserved. The OCI revision label identifies the actual packaging commit. Pull requests and feature branches run tests with no registry write access.
+The first stable releases predate the container workflow. To fill a missing version, CI compares the Cargo files, Rust source, embedded assets, grants and license with the Git tag. Existing version tags are preserved. The OCI revision label identifies the actual packaging commit. Pull requests and feature branches run tests with no registry write access.
 
 ### Build a private mirror
 
@@ -64,9 +65,10 @@ For a custom registry, use the following alternative commands from a Linux amd64
 
 ```sh
 export IMAGE_REPO=registry.example.org/build/hashserv-rs
+export IMAGE_TAG=sha-$(git rev-parse HEAD)
 cargo build --locked --release --bin hashserv-rs
-docker build -t "$IMAGE_REPO:1.0.1" .
-docker push "$IMAGE_REPO:1.0.1"
+docker build -t "$IMAGE_REPO:$IMAGE_TAG" .
+docker push "$IMAGE_REPO:$IMAGE_TAG"
 helm lint --strict charts/hashserv-rs
 helm package charts/hashserv-rs
 ```
@@ -93,7 +95,7 @@ kubectl -n hashserv create secret generic hashserv-bootstrap --from-file="$SECRE
 
 ```sh
 helm upgrade --install hs charts/hashserv-rs -n hashserv \
-  --set image.repository="$IMAGE_REPO" \
+  --set image.repository="$IMAGE_REPO" --set-string image.tag="$IMAGE_TAG" \
   --set writer.bootstrapSecret=hashserv-bootstrap --wait --timeout 5m
 ```
 
@@ -111,7 +113,7 @@ Use a dedicated empty database or a restored copy. Give the writer ownership of 
 target/release/hashserv-rs --migrate-only
 psql -v ON_ERROR_STOP=1 -f deploy/grants.sql
 helm upgrade --install hs charts/hashserv-rs -n hashserv \
-  -f deploy/external-values.yaml --set image.repository="$IMAGE_REPO" \
+  -f deploy/external-values.yaml --set image.repository="$IMAGE_REPO" --set-string image.tag="$IMAGE_TAG" \
   --set-string writer.bootstrapSecret="" --wait --timeout 5m
 ```
 
@@ -123,7 +125,7 @@ Customize the SSO values and replace the placeholder in `portal.adminSubjects` w
 
 ```sh
 helm upgrade --install hs charts/hashserv-rs -n hashserv \
-  --set image.repository="$IMAGE_REPO" \
+  --set image.repository="$IMAGE_REPO" --set-string image.tag="$IMAGE_TAG" \
   -f deploy/portal-values.yaml -f deploy/personal-values.yaml --wait
 ```
 
@@ -135,9 +137,35 @@ Follow [identity.md](identity.md), provision the identity and TLS Secrets and cu
 
 Once provisioned, remove the bootstrap setting on the next upgrade by passing `--set writer.bootstrapSecret=""`. Preserve all image and database values. Repeated bootstrap resets the native administrator verifier. Give each publishing service a separate native account with @read and @report. Change the Secret and restart the affected workload when rotating mounted environment values.
 
+## AKS ingress
+
+Choose **one** profile. Both use a standard Kubernetes Ingress, HTTPS for the portal and WSS for BitBake. The examples work with internal or external PostgreSQL, the preset or a named server map. Keep `ingress.server` aligned with the public endpoint. The split example selects `developers` and keeps `automation` private.
+
+| Traffic path | Profile | Site-specific settings |
+|---|---|---|
+| Direct ingress through Azure Application Gateway with AGIC | [aks-ingress.yaml](aks-ingress.yaml) | Use the dedicated gateway subnet as seen at the pod. Check the IngressClass and the HTTP probe on port 9091 at `/live` |
+| In-cluster Traefik | [aks-traefik.yaml](aks-traefik.yaml) | Match the namespace, pod labels, entry point, IngressClass and dedicated proxy addresses |
+
+Replace the documentation ranges and hostnames. Do not trust a whole cluster or a subnet shared with ordinary workloads. For another direct controller use its actual class, source addresses and annotations. If an HTTP proxy sits ahead of Traefik, set `forwardedHeaders.trustedIPs` on the entry point only for that hop, keep insecure mode off and include the trusted chain in `ingress.trustedProxies`. Verify the source survives any load balancer or SNAT. The application cannot recover a client IP lost upstream.
+
+```sh
+# Configure secrets, SSO, DNS and TLS. Supply a site values file and image digest.
+export PROFILE=deploy/aks-ingress.yaml  # or deploy/aks-traefik.yaml
+helm upgrade --install hs charts/hashserv-rs -n hashserv \
+  -f deploy/portal-values.yaml -f deploy/split-values.yaml \
+  -f "$PROFILE" -f "$SITE_VALUES" --set-string image.digest="$IMAGE_DIGEST" \
+  --wait --timeout 5m
+```
+
+For an external database add `-f deploy/external-values.yaml` before the site overrides and follow the external migration steps. To use the preset omit the split file. Set `ingress.trustedProxies` in the site file to exact IPs or dedicated CIDRs. An empty trust list with ingress enabled fails validation. The legacy `portal.trustedProxyIPs` setting applies only with chart ingress disabled.
+
+Only the selected server and portal trust forwarded addresses. Both profiles use `x-forwarded-for`. The proxy must append its actual peer or replace the header with the verified source. The application walks from the right to the first untrusted address and accepts IPs with source ports. Missing, duplicated or unusable headers from a trusted peer fail closed. For an ingress that always overwrites `X-Real-IP` with a single IP, set `ingress.clientHeader: x-real-ip`. Headers from untrusted peers are ignored.
+
+Use a CNI that enforces NetworkPolicy. The chart limits exposed pods to controller selectors or gateway addresses. Check for overlapping allow rules and apply separate restrictions to private servers and PostgreSQL. Protect internal HTTP and WS legs on untrusted networks. Test that two clients behind the same proxy can authenticate independently, that a known lookup succeeds over WSS and that neither public host serves internal diagnostics. For AGIC, check backend health for both hosts. For Traefik, check router TLS and the WebSocket upgrade.
+
 ## Check and recover
 
 - Run `kubectl -n hashserv get deployments,statefulsets,pvc,services`. For release hs using the preset, forward `svc/hs-hashserv-reader` port 8686 on loopback and run `bitbake-hashclient --address ws://127.0.0.1:8686 ping`. Ping checks protocol availability only. Follow with an authenticated get-user and a known lookup.
-- Scrape port 9090 on each hash server at /metrics. Check /live and /ready separately. Import [dashboard.json](dashboard.json) in Grafana. The portal exposes /ready on 8080. Review hs_audit through a restricted SQL role.
+- Use a protected in-pod collector to scrape `http://127.0.0.1:9090/metrics` from each hash server. The chart keeps diagnostics off the Services and checks `/ready` and `/live` via exec probes. The optional gateway listener only returns liveness. Import [dashboard.json](dashboard.json) in Grafana. Review `hs_audit` and `hs_audit_rollup` through a restricted SQL role and archive detailed records before they reach the [per-subject limit](https://asappia.github.io/hashserv-rs/security/#token-retention-and-audit).
 - Before migration, pause writes and GC, take and restore a snapshot into a separate database, and compare counts plus a sorted export of method, taskhash and unihash. The migration keeps hs_v2_backup when upgrading v2. Validate ownership and permissions on the restored copy.
 - Move traffic only after comparing representative lookups and a build. For rollback, stop new writes and restore the pre-change snapshot or replay intervening changes first. Helm rollback reverts Kubernetes resources only. Do not let Python and Rust migrate or write the same database concurrently. Revoke credentials created after the restore point and force a fresh entitlement check before reopening the reader.
