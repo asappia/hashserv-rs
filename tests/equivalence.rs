@@ -1,4 +1,6 @@
-use hashserv_rs::{InvalidUnihash, Store};
+// SPDX-FileCopyrightText: 2026 Alessandro Sappia
+// SPDX-License-Identifier: GPL-2.0-only
+use hashserv_model::{InvalidUnihash, Store};
 
 #[test]
 fn same_output_converges_only_within_one_method() {

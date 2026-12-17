@@ -1,4 +1,11 @@
+// SPDX-FileCopyrightText: 2026 Alessandro Sappia
 // SPDX-License-Identifier: GPL-2.0-only
+//! Persistent hash mappings, output metadata and maintenance operations.
+//!
+//! SQLite uses a single connection. PostgreSQL coordinates multiple writers
+//! with transaction locks. A task mapping belongs to a method, while the
+//! existence check searches across methods.
+
 use crate::{field, valid};
 use anyhow::{ensure, Result};
 use chrono::Utc;
@@ -6,6 +13,7 @@ use serde_json::{json, Value};
 use sqlx::{any::AnyPoolOptions, Any, AnyPool, Row, Transaction};
 use std::time::Duration;
 
+/// Columns accepted for filtering task mappings.
 pub const U: &[&str] = &["method", "taskhash", "unihash", "gc_mark"];
 const O: &[&str] = &[
     "method",
@@ -19,15 +27,18 @@ const O: &[&str] = &[
     "outhash_siginfo",
 ];
 
+/// Shared SQLx pool and backend selection for one database.
 #[derive(Clone)]
 pub struct Db {
     pub pool: AnyPool,
     pub(crate) pg: bool,
 }
 
+/// Transaction shared by persistence and authorization checks.
 pub type Tx<'a> = Transaction<'a, Any>;
 
 impl Db {
+    /// Connect to a SQLite path or PostgreSQL URL. Only writable connections may migrate.
     pub async fn open(path: &str, ro: bool, migrate: bool) -> Result<Self> {
         sqlx::any::install_default_drivers();
         let pg = path.starts_with("postgres");
@@ -167,6 +178,7 @@ impl Db {
         Ok(())
     }
 
+    /// Return the unihash stored for a method and task hash.
     pub async fn get(&self, m: &str, t: &str) -> Result<Option<String>> {
         Ok(
             sqlx::query_scalar("SELECT unihash FROM unihashes_v3 WHERE method=$1 AND taskhash=$2")
@@ -176,6 +188,7 @@ impl Db {
                 .await?,
         )
     }
+    /// Check for a unihash across all methods.
     pub async fn exists(&self, u: &str) -> Result<bool> {
         Ok(
             sqlx::query("SELECT 1 FROM unihashes_v3 WHERE unihash=$1 LIMIT 1")
@@ -185,6 +198,8 @@ impl Db {
                 .is_some(),
         )
     }
+    /// Return the oldest matching output or JSON null. `output` switches the key from
+    /// taskhash to outhash. `joined` requires a live task mapping.
     pub async fn full(&self, m: &str, k: &str, output: bool, joined: bool) -> Result<Value> {
         let key = if output { "outhash" } else { "taskhash" };
         let (extra, join) = if joined {
@@ -235,6 +250,9 @@ impl Db {
         }
         Ok(())
     }
+    /// Record a report and return the winning unihash. A local mapping takes
+    /// precedence over an upstream fallback. Cached reports can preserve upstream
+    /// timestamps. Managed writes recheck the actor inside the transaction.
     pub async fn record(
         &self,
         d: &Value,
@@ -296,6 +314,7 @@ impl Db {
         Ok(actual.unwrap_or_else(|| proposed.to_owned()))
     }
 
+    /// Dispatch database statistics, mark and sweep, removal and unused output cleanup.
     pub async fn maintenance(&self, op: &str, d: &Value) -> Result<Value> {
         if op == "get-db-query-columns" {
             let mut cols = U.iter().chain(O).copied().collect::<Vec<_>>();

@@ -1,4 +1,11 @@
+// SPDX-FileCopyrightText: 2026 Alessandro Sappia
 // SPDX-License-Identifier: GPL-2.0-only
+//! HTTP handlers for SSO login, token management, roles and hash counts.
+//!
+//! Pending logins and browser sessions live in this process. A session carries
+//! the epoch of its grant. Revocation can invalidate all previous sessions
+//! without having to locate every session cookie.
+
 use crate::{
     auth::{random, verifier},
     db::{Db, Tx},
@@ -25,12 +32,14 @@ use std::{
 use uuid::Uuid;
 type Shared = Arc<Portal>;
 #[derive(Clone)]
+/// Short-lived browser session bound to an authorization epoch and CSRF token.
 struct Session {
     subject: String,
     csrf: String,
     expires: i64,
     epoch: i64,
 }
+/// Portal state, shared with the periodic entitlement worker.
 struct Portal {
     db: Db,
     id: Identity,
@@ -57,7 +66,7 @@ async fn audit(tx: &mut Tx<'_>, subject: &str, action: &str, name: &str) -> Resu
     Ok(())
 }
 impl Portal {
-    // A late grant can never override a denial committed during the access check.
+    /// A late grant can never override a denial committed during the access check.
     async fn check(&self, subject: &str, login: bool) -> Result<i64> {
         let before = now();
         let epoch = sqlx::query_scalar::<_, i64>("SELECT epoch FROM hs_grants WHERE subject=$1")
@@ -96,6 +105,7 @@ impl Portal {
         tx.commit().await?;
         Ok(epoch.max(1))
     }
+    /// Refresh access for recently checked accounts and users with live devices.
     async fn reconcile(&self) -> Result<()> {
         let subjects=sqlx::query_scalar::<_,String>("SELECT subject FROM hs_grants WHERE active=1 AND (checked>$1 OR EXISTS(SELECT 1 FROM hs_devices d WHERE d.subject=hs_grants.subject AND revoked=0 AND expires>$2))")
             .bind(now()-900).bind(now()).fetch_all(&self.db.pool).await?;
@@ -170,6 +180,7 @@ impl Portal {
             "role":if publisher {"publisher"} else {"reader"},"admin":self.admin(s)
         }))
     }
+    /// Issue, rotate or revoke credentials after checking session ownership.
     async fn change(&self, s: &Session, d: Action) -> Result<Value> {
         ensure!(
             d.scope.is_none() || d.action == "create",
@@ -296,6 +307,7 @@ impl Portal {
         }
         Ok(json!({"users":users,"next":cursor}))
     }
+    /// Change publishing rights and revoke outstanding write tokens on demotion.
     async fn set_role(&self, s: &Session, change: RoleChange) -> Result<()> {
         ensure!(self.admin(s), "admin required");
         ensure!(matches!(change.role.as_str(), "reader" | "publisher"));
@@ -347,8 +359,8 @@ impl Portal {
         tx.commit().await?;
         Ok(())
     }
+    /// Cache a shared snapshot for 60 seconds to avoid repeated DISTINCT scans.
     async fn hash_stats(&self) -> Result<Value> {
-        // One shared snapshot prevents repeated DISTINCT scans on large caches.
         let mut cache = self.stats.lock().await;
         if let Some((at, value)) = cache.as_ref() {
             if at.elapsed() < Duration::from_secs(60) {
@@ -566,6 +578,7 @@ fn sync_period(value: Option<&str>, age: i64) -> Result<Duration> {
     Ok(Duration::from_secs(period as u64))
 }
 
+/// Start the portal HTTP service and periodically reconcile access grants.
 pub async fn serve(db: Db, addr: &str, age: i64) -> Result<()> {
     let endpoint = setting("HS_BITBAKE_ENDPOINT")?;
     validate_endpoint(&endpoint)?;

@@ -1,14 +1,37 @@
+// SPDX-FileCopyrightText: 2026 Alessandro Sappia
+// SPDX-License-Identifier: GPL-2.0-only
 //! In-memory model of the core BitBake hash-equivalence rules.
 //!
 //! A task's first mapping survives a divergent report. An output can be
 //! shared between tasks in one method. A read-only report observes output
 //! equivalence without changing either index.
+//!
+//! Use this crate to test equivalence rules in a single process. The
+//! [server](https://asappia.github.io/hashserv-rs/api/hashserv_rs/)
+//! implements the network protocol, SQL storage and identity checks.
+//!
+//! # Two tasks, one output
+//!
+//! ```
+//! use hashserv_model::Store;
+//!
+//! let mut store = Store::default();
+//! let first = "a".repeat(64);
+//! let second = "b".repeat(64);
+//! store.report("build", "task-a", "same-output", &first)?;
+//! let winner = store.report("build", "task-b", "same-output", &second)?;
+//! assert_eq!(winner, first);
+//! assert_eq!(store.get("build", "task-b"), Some(first.as_str()));
+//! assert!(!store.exists(&second));
+//! # Ok::<(), hashserv_model::InvalidUnihash>(())
+//! ```
 
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
+/// A candidate must contain exactly 64 lowercase hexadecimal digits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidUnihash;
 
@@ -39,7 +62,8 @@ struct Method {
 }
 
 /// Compact, append-only model for comparing behavior against upstream.
-/// Persistent rows, metadata, deletion and garbage collection are separate work.
+/// Each method has independent task and output indexes. Use the server for
+/// persistent data, metadata, deletion and garbage collection.
 #[derive(Default)]
 pub struct Store {
     methods: HashMap<String, Method>,
@@ -47,6 +71,7 @@ pub struct Store {
 }
 
 impl Store {
+    /// Look up the canonical unihash for this method and task, if known.
     pub fn get(&self, method: &str, task: &str) -> Option<&str> {
         self.methods
             .get(method)?
@@ -55,6 +80,7 @@ impl Store {
             .map(String::as_str)
     }
 
+    /// Check whether any method has accepted this unihash as a winner.
     pub fn exists(&self, unihash: &str) -> bool {
         self.known.contains(unihash)
     }
@@ -69,6 +95,10 @@ impl Store {
 
     /// Resolve by output and echo the candidate on a miss. The reader never
     /// consults the existing task mapping when the output is unknown.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidUnihash`] on a malformed candidate, even on a hit.
     pub fn report_read_only(
         &self,
         method: &str,
@@ -83,6 +113,10 @@ impl Store {
     }
 
     /// Install a task mapping without recording output equivalence.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidUnihash`] on a malformed candidate, even on a hit.
     pub fn report_equiv(
         &mut self,
         method: &str,
@@ -101,6 +135,10 @@ impl Store {
 
     /// Canonicalize a writer report. The existing task wins even if the
     /// incoming output was first observed under a different task.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidUnihash`] on a malformed candidate, even on a hit.
     pub fn report(
         &mut self,
         method: &str,

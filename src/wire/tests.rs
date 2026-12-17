@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 Alessandro Sappia
 // SPDX-License-Identifier: GPL-2.0-only
 use super::*;
 use tokio::io::{duplex, AsyncWriteExt};

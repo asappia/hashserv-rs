@@ -1,4 +1,24 @@
+// SPDX-FileCopyrightText: 2026 Alessandro Sappia
 // SPDX-License-Identifier: GPL-2.0-only
+//! BitBake hash equivalence server and optional credential portal.
+//!
+//! # Follow a request
+//!
+//! 1. [`listen`] accepts a connection and [`wire::Wire`] negotiates OEHASHEQUIV 1.1.
+//! 2. [`rpc::run`] authenticates the connection and dispatches requests.
+//! 3. [`auth::User`] checks permissions and [`db::Db`] resolves the mapping.
+//! 4. On a configured writer, [`rpc::backfill`] fetches metadata from the upstream.
+//!
+//! # Personal credentials
+//!
+//! A separate process runs [`portal::serve`]. It uses [`identity::Identity`] to
+//! authenticate users and refresh their access. The portal and hash servers
+//! share database grants and a device key. The client sends a device credential
+//! over WSS and never needs to handle the browser login.
+//!
+//! This reference includes private implementation details. See the
+//! [operator guide](https://asappia.github.io/hashserv-rs/) for deployment.
+
 mod auth;
 mod db;
 mod identity;
@@ -30,6 +50,7 @@ use tokio_rustls::{
 };
 use wire::Wire;
 
+/// Command-line options and their environment variable bindings.
 #[derive(Parser)]
 #[command(version, about)]
 struct Options {
@@ -107,6 +128,7 @@ struct Options {
     #[arg(long, requires = "grant_roles")]
     restrict_reader: bool,
 }
+/// Database pool, connection budget, counters and backfill queue for one process.
 struct App {
     db: db::Db,
     opt: Options,
@@ -221,6 +243,7 @@ fn spawn<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
         }
     });
 }
+/// Accept Unix sockets, TCP, WebSocket or TLS WebSocket connections until shutdown.
 async fn listen(app: Arc<App>) -> Result<()> {
     let opt = &app.opt;
     if let Some(path) = opt.bind.strip_prefix("unix://") {
@@ -309,6 +332,7 @@ async fn main() -> Result<()> {
     run(Options::parse()).await
 }
 
+/// Validate the selected role before migrating, serving HTTP or accepting BitBake clients.
 async fn run(opt: Options) -> Result<()> {
     let anon = auth::parse_perms(
         opt.anon_perms

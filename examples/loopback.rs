@@ -1,8 +1,10 @@
+// SPDX-FileCopyrightText: 2026 Alessandro Sappia
+// SPDX-License-Identifier: GPL-2.0-only
 //! Single-client protocol fixture. No credentials or external interfaces.
 //! Exits when its one loopback client disconnects.
 #![forbid(unsafe_code)]
 
-use hashserv_rs::Store;
+use hashserv_model::Store;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;

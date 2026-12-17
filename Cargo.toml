@@ -2,10 +2,16 @@
 name = "hashserv-rs"
 version = "1.0.0"
 edition = "2021"
+authors = ["Alessandro Sappia"]
+documentation = "https://asappia.github.io/hashserv-rs/"
 license = "GPL-2.0-only"
 description = "BitBake hash equivalence server with individual developer credentials"
 repository = "https://github.com/asappia/hashserv-rs"
 publish = false
+
+[lib]
+name = "hashserv_model"
+path = "src/lib.rs"
 
 [workspace]
 resolver = "2"

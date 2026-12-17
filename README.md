@@ -2,6 +2,8 @@
 
 [![Compatibility](https://github.com/asappia/hashserv-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/asappia/hashserv-rs/actions/workflows/ci.yml)
 
+[Documentation](https://asappia.github.io/hashserv-rs/) · [Illustrated token guide](https://asappia.github.io/hashserv-rs/tokens/) · [Server internals](https://asappia.github.io/hashserv-rs/api/hashserv_rs/) · [Library API](https://asappia.github.io/hashserv-rs/api/hashserv_model/)
+
 Rust hash equivalence server for BitBake. Version 1.0.0 targets the [26 RPCs](compat/Protocol_matrix.csv) of OEHASHEQUIV 1.1 in BitBake 2.20.0. Run one server or a set of independently scaled endpoints. Use native accounts alone or add an SSO portal that issues a scoped credential for each device.
 
 ```mermaid
@@ -58,5 +60,7 @@ The [CI workflow](.github/workflows/ci.yml) checks formatting, runs Rust tests a
 Anonymous permissions default to `@none`. To reproduce the upstream anonymous defaults in a disposable environment, pass `--anon-perms @read,@report,@db-admin`. Revocation takes effect on existing sessions too. Limits include 16 MiB messages, 64 KiB lines on stream sockets and 512 concurrent connections per process by default. The server uses SQLite for local operation and PostgreSQL for multiple pods. It does not emulate arbitrary SQLAlchemy dialects. Benchmark results are specific to the runner. Passing the pinned tests does not certify all BitBake versions, external identity providers or production workloads.
 
 ## License
+
+Copyright © 2026 Alessandro Sappia.
 
 [GNU General Public License version 2 only](LICENSE) · SPDX `GPL-2.0-only`. Upstream BitBake code and tests retain their respective copyright notices and licenses.

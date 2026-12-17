@@ -21,6 +21,7 @@ def viewport(browser, width, height):
     days = 100 if width == 768 else 90
     devices = []
     signed_in = False
+    long_subject = True
     admin = False
     role = "reader"
     def route(r):
@@ -36,7 +37,7 @@ def viewport(browser, width, height):
             assert signed_in and admin
             if r.request.method == "GET":
                 r.fulfill(json={"users":[{"id":1,"subject":"build-user:17","role":role,"admin":True},
-                                         {"id":2,"subject":"x"*110,"role":"reader","admin":False}],
+                                         {"id":2,"subject":"x"*110 if long_subject else "developer-42","role":"reader","admin":False}],
                                 "next":None})
             else:
                 assert r.request.headers["x-csrf-token"] == "fixture"
@@ -55,7 +56,7 @@ def viewport(browser, width, height):
                 data = json.loads(r.request.post_data)
                 if data["action"] == "create":
                     assert data["scope"] == ("write" if role == "publisher" else "read")
-                    devices.append({"label":data["label"],"username":name,"expires":1893456000,
+                    devices.append({"label":data["label"],"username":name,"expires":1797505200 + days*86400,
                                     "scope":data["scope"]})
                 if data["action"] == "rotate":
                     assert data["username"] == name
@@ -67,6 +68,16 @@ def viewport(browser, width, height):
         else:
             r.abort()
     page.route("**/*", route)
+
+    def guide_shot(state):
+        # Only these captures are candidates for the public guide.
+        expect(page.locator("#secret")).to_have_text("")
+        expect(page.locator("#once")).to_be_hidden()
+        if state != "admin":
+            expect(page.locator("#mappings")).to_have_text("1,234,567")
+        if width == 1440 or (width == 390 and state == "devices"):
+            page.mouse.move(0, 0)
+            page.locator("main").screenshot(path=out/f"guide-{width}-{state}.png")
 
     def check_layout(state):
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
@@ -87,6 +98,13 @@ def viewport(browser, width, height):
     assert " ".join(page.locator("body").inner_text().split()) == "# hashserv-rs Sign in with SSO"
     expect(page.locator("#account")).to_be_hidden()
     check_layout("login")
+    if width == 1440:
+        top = page.locator("header").bounding_box()
+        bottom = page.locator("#welcome").bounding_box()
+        page.screenshot(path=out/"guide-1440-login.png", clip={
+            "x": (width - 420) / 2, "y": top["y"] - 42, "width": 420,
+            "height": bottom["y"] + bottom["height"] - top["y"] + 84,
+        })
     signed_in = True
     page.reload()
     expect(page.locator("#lifetime")).to_contain_text(f"{days} days")
@@ -94,6 +112,7 @@ def viewport(browser, width, height):
     expect(page.locator("#nav")).to_be_hidden()
     expect(page.locator("#scope")).to_be_hidden()
     page.get_by_label("Device name").fill("build-laptop")
+    guide_shot("create")
     page.get_by_text("Create credential").click()
     expect(page.locator("#secret")).to_contain_text("create"*11)
     expect(page.locator("#devices .device")).to_have_count(1)
@@ -102,6 +121,7 @@ def viewport(browser, width, height):
     assert page.evaluate("window.testClipboard") == f"machine {endpoint} login {name} password " + "create"*11
     page.get_by_text("I’ve saved it").click()
     expect(page.locator("#secret")).to_have_text("")
+    guide_shot("devices")
     page.get_by_role("button", name="Rotate token", exact=True).click()
     expect(page.locator("#secret")).to_contain_text("rotate"*11)
     page.get_by_role("button", name="Revoke", exact=True).click()
@@ -111,13 +131,17 @@ def viewport(browser, width, height):
     page.get_by_role("button", name="Manage access").click()
     expect(page.locator("#users .device")).to_have_count(2)
     check_layout("roles")
+    long_subject = False
     page.get_by_role("button", name="Grant write access").first.click()
     expect(page.get_by_role("button", name="Remove write access")).to_be_visible()
+    expect(page.get_by_text("developer-42", exact=True)).to_be_visible()
+    guide_shot("admin")
     page.get_by_role("button", name="My tokens").click()
     expect(page.locator("#scope")).to_have_value("read")
     page.get_by_label("Token access").select_option("write")
     expect(page.locator("#write-note")).to_be_visible()
     check_layout("publisher")
+    guide_shot("publisher")
     page.get_by_label("Device name").fill("A"*80)
     page.get_by_text("Create credential").click()
     expect(page.locator("#devices .device")).to_have_count(1)

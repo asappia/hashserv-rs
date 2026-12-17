@@ -1,0 +1,68 @@
+:root {
+  --md-primary-fg-color: #122b40;
+  --md-primary-bg-color: #fff;
+  --md-accent-fg-color: #007565;
+  --md-text-font: system-ui, sans-serif;
+  --md-code-font: ui-monospace, monospace;
+}
+[data-md-color-scheme="default"] {
+  --md-typeset-a-color: #006f5e;
+  --md-default-fg-color: #192f46;
+  --md-default-fg-color--light: #254055;
+}
+[data-md-color-scheme="slate"] {
+  --md-typeset-a-color: #62dfc6;
+  --md-accent-fg-color: #62dfc6;
+}
+.md-header { box-shadow:none }
+.md-header__button.md-logo img { width:1.45rem; height:1.45rem }
+.md-typeset h1, .md-typeset h2 { font-weight:700; letter-spacing:-.03em }
+.md-typeset h1 { line-height:1.14; margin-bottom:.7em }
+.md-typeset h2 { font-size:1.4em }
+.md-typeset .intro {
+  padding:clamp(1.1rem, 4vw, 2.25rem);
+  border-radius:.6rem;
+  background:radial-gradient(ellipse at 100% 0%, #165864, transparent 65%), #122b40;
+  color:#e2eff7;
+}
+.md-typeset .intro h1 {
+  margin:.55rem 0;
+  font-size:clamp(1.65rem, 4.3vw, 2.65rem);
+  max-width:16em;
+  color:#fff;
+  letter-spacing:-.045em;
+}
+.md-typeset .intro .headerlink { display:none }
+.md-typeset .intro p { max-width:44rem; margin:.6rem 0 0 }
+.md-typeset .kicker {
+  color:#76efd9;
+  letter-spacing:.05em;
+  font:600 .7rem ui-monospace,monospace;
+}
+.md-typeset .md-button { border:1px solid; border-radius:.3rem; padding:.6em 1em }
+.md-typeset .md-button--primary { background:#00705f; border-color:#00705f; color:white }
+.md-typeset .intro .md-button { color:white; border-color:#92adbe; margin:.5rem .5rem 0 0 }
+.md-typeset .intro .md-button--primary,
+.md-typeset .intro .md-button:hover,
+.md-typeset .intro .md-button:focus { color:#102b37; background:#76efd9; border-color:#76efd9 }
+.md-typeset .grid.cards > ul > li { display:flex; flex-direction:column; border-radius:.5rem; padding:1.05rem 1.2rem }
+.md-typeset .grid.cards > ul > li > p:last-child { margin-top:auto }
+.md-typeset .grid.cards strong { font-size:1.075em }
+.md-typeset .grid.cards a { font-weight:650 }
+.md-typeset img[src*="screens/"] {
+  display:block;
+  margin:1em auto;
+  height:auto;
+  border:1px solid #cfdae2;
+  border-radius:.5rem;
+}
+.md-typeset .login-shot { margin-left:0 !important }
+.md-typeset code { overflow-wrap:anywhere }
+.md-typeset .headerlink { margin-left:.35em }
+.md-typeset table:not([class]) { font-size:.75rem }
+.md-copyright { color:#eef4f8 }
+@media(max-width:34rem) {
+  .md-typeset .intro .md-button { width:100%; text-align:center }
+  .md-typeset .intro .kicker { font-size:.62rem }
+  .md-typeset h1 { font-size:1.8em }
+}

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2026 Alessandro Sappia
 // SPDX-License-Identifier: GPL-2.0-only
 //! Provider-neutral OIDC login and independent live authorization checks.
 use crate::{auth::random, field};
@@ -11,18 +12,21 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 use url::Url;
 
+/// Read a required, nonempty environment setting.
 pub fn setting(k: &str) -> Result<String> {
     std::env::var(k)
         .ok()
         .filter(|v| !v.is_empty())
         .with_context(|| format!("missing {k}"))
 }
+/// One pending login with state, nonce, PKCE verifier and expiry.
 pub struct Challenge {
     pub state: String,
     nonce: String,
     pkce: String,
     pub expires: i64,
 }
+/// OIDC client and independent live authorization source.
 pub struct Identity {
     http: Client,
     issuer: String,
@@ -52,6 +56,7 @@ fn endpoint(value: &str, fixture: bool) -> Result<Url> {
 }
 
 impl Identity {
+    /// Load provider metadata and verify its issuer against the configured value.
     pub async fn new() -> Result<Self> {
         let fixture = cfg!(debug_assertions) && std::env::var("HS_TEST_AUTHORITY").is_ok();
         Self::from_settings(setting, fixture).await
@@ -105,6 +110,7 @@ impl Identity {
         })
     }
 
+    /// Create a five-minute challenge and the corresponding authorization URL.
     pub fn begin(&self) -> Result<(Challenge, String)> {
         let c = Challenge {
             state: random(),
@@ -128,6 +134,7 @@ impl Identity {
         ]);
         Ok((c, url.into()))
     }
+    /// Exchange a code, verify the signed ID token and bind the subject to this client.
     pub async fn exchange(&self, c: &Challenge, code: &str) -> Result<String> {
         let data: Value = self
             .http
@@ -195,11 +202,14 @@ impl Identity {
         ))?)
     }
 
+    /// Return the subject only when both issuer and client match this deployment.
     pub fn subject_id(&self, subject: &str) -> Option<String> {
         let (issuer, client, sub, _) =
             serde_json::from_str::<(String, String, String, String)>(subject).ok()?;
         (issuer == self.issuer && client == self.client).then_some(sub)
     }
+    /// Check SCIM membership or policy. An explicit denial returns `false`. A service
+    /// failure returns an error so that the caller can apply the staleness limit.
     pub async fn entitled(&self, subject: &str) -> Result<bool> {
         let Ok((issuer, client, sub, id)) =
             serde_json::from_str::<(String, String, String, String)>(subject)
