@@ -400,8 +400,12 @@ pub async fn bootstrap(app: &App, name: &str, secret: &str) -> Result<()> {
     let mut tx = app.db.pool.begin().await?;
     // This conditional write serializes competing bootstraps on both databases.
     // The marker and account creation commit together, or neither does.
-    let claimed = sqlx::query("UPDATE config SET value='consumed' WHERE name='hs-native-bootstrap' AND value='pending'")
-        .execute(&mut *tx).await?.rows_affected();
+    let claimed = sqlx::query(
+        "UPDATE config SET value='consumed' WHERE name='hs-native-bootstrap' AND value='pending'",
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
     if claimed == 1 {
         sqlx::query("INSERT INTO users(username,permissions,token) SELECT $1,'@all',$2 WHERE NOT EXISTS (SELECT 1 FROM users) ON CONFLICT(username) DO NOTHING")
             .bind(name).bind(native_hash(secret)).execute(&mut *tx).await?;

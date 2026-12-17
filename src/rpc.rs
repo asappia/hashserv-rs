@@ -11,10 +11,7 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{
-        atomic::Ordering,
-        Arc, Mutex,
-    },
+    sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -107,7 +104,10 @@ fn admit_backfill(
     if pending.keys.contains(&key) {
         return Ok(None);
     }
-    ensure!(pending.keys.len() < BACKFILLS_GLOBAL, "upstream backfill busy");
+    ensure!(
+        pending.keys.len() < BACKFILLS_GLOBAL,
+        "upstream backfill busy"
+    );
     ensure!(
         pending.accounts.get(account).copied().unwrap_or(0) < BACKFILLS_PER_ACCOUNT,
         "account backfill limit reached"
@@ -604,9 +604,8 @@ mod security_regressions {
         assert!(admit_backfill(&state, "bob", key.clone())?.is_none());
         let mut tickets = vec![];
         for i in 1..BACKFILLS_PER_ACCOUNT {
-            tickets.push(
-                admit_backfill(&state, "alice", ("method".into(), i.to_string()))?.unwrap(),
-            );
+            tickets
+                .push(admit_backfill(&state, "alice", ("method".into(), i.to_string()))?.unwrap());
         }
         assert!(admit_backfill(&state, "alice", ("method".into(), "extra".into())).is_err());
         assert!(admit_backfill(&state, "bob", ("method".into(), "extra".into()))?.is_some());

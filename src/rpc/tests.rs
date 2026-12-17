@@ -402,14 +402,16 @@ async fn malformed_websocket_stream_item_never_reaches_native_upstream() -> Resu
     reader.authenticate(&server, &login).await?;
     let (a, b) = tokio::io::duplex(65536);
     let (mut client, mut peer) = tokio::try_join!(
-        async {
-            Ok::<_, anyhow::Error>(client_async("ws://localhost/", a).await?.0)
-        },
+        async { Ok::<_, anyhow::Error>(client_async("ws://localhost/", a).await?.0) },
         Wire::accept(b, true)
     )?;
     let client_work = async {
         assert_eq!(
-            client.next().await.context("missing stream greeting")??.into_text()?,
+            client
+                .next()
+                .await
+                .context("missing stream greeting")??
+                .into_text()?,
             "\"ok\""
         );
         client.send(Message::Text("invalid\nitem".into())).await?;
@@ -426,6 +428,8 @@ async fn malformed_websocket_stream_item_never_reaches_native_upstream() -> Resu
         tokio::try_join!(client_work, server_work)
     })
     .await??;
-    assert!(timeout(Duration::from_millis(100), listener.accept()).await.is_err());
+    assert!(timeout(Duration::from_millis(100), listener.accept())
+        .await
+        .is_err());
     Ok(())
 }
