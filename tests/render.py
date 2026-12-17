@@ -37,6 +37,11 @@ def args(spec):
     return spec["template"]["spec"]["containers"][0]["args"]
 
 
+personal = deployments("personal")
+assert set(personal) == {"portal", "builds"}
+assert "--managed-only" in args(personal["builds"]) and "--read-only" not in args(personal["builds"])
+settings = personal["portal"]["template"]["spec"]["containers"][0]["env"]
+assert next(e["value"] for e in settings if e["name"] == "HS_ADMIN_SUBJECTS") == '["replace-with-oidc-subject"]'
 assert set(deployments("single")) == {"shared"}
 assert set(deployments("readonly")) == {"mirror"}
 assert "--read-only" in args(deployments("readonly")["mirror"])

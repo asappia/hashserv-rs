@@ -15,6 +15,7 @@ helm template demo "$chart" -f deploy/portal-values.yaml -f deploy/split-values.
 helm template demo "$chart" -f deploy/portal-values.yaml --set-json 'servers={}' --set-string ingress.server= > /tmp/portalonly.yaml
 if helm template bad "$chart" -f deploy/portal-values.yaml --set portal.tokenTTL=86400 >/dev/null 2>&1; then exit 1; fi
 helm template demo "$chart" --set servers.mirror.mode=readOnly > /tmp/readonly.yaml
+helm template demo "$chart" -f deploy/portal-values.yaml -f deploy/personal-values.yaml > /tmp/personal.yaml
 if helm template bad "$chart" --set servers.bad.mode=invalid >/dev/null 2>&1; then exit 1; fi
 if helm template bad "$chart" -f deploy/single-values.yaml --set ingress.enabled=true >/dev/null 2>&1; then exit 1; fi
 python3 tests/render.py
@@ -48,4 +49,10 @@ helm install remote "$chart" -f deploy/single-values.yaml --set postgresql.mode=
 test "$(kubectl get statefulset -o name | wc -l)" -eq 1
 test "$(kubectl get pvc -o name | wc -l)" -eq 1
 python3 tests/cluster.py
+# Query with the actual portal database role. Only aggregate rows are visible.
+kubectl exec local-hashserv-postgres-0 -- sh -ec '
+  export PGPASSWORD="$PORTAL_PASSWORD"
+  psql -h 127.0.0.1 -U hashserv_portal -d hashserv -v ON_ERROR_STOP=1 -c "SELECT * FROM hs_hash_stats"
+  if psql -h 127.0.0.1 -U hashserv_portal -d hashserv -c "SELECT * FROM unihashes_v3 LIMIT 1" 2>/dev/null; then exit 1; fi
+'
 helm uninstall remote local

@@ -129,11 +129,13 @@ def check(db, directory):
                           address="wss://127.0.0.1:0", env=common))
         ro2 = enter(server(db, "-r", "--managed-only", env=common))
         mixed = enter(server(db, "--mixed-auth", env=common))
+        personal = enter(server(db, "--managed-only", env=common))
         settings = {**common, "HS_ACCESS_MODE":"scim", "HS_ACCESS_URL":authority+"/scim/v2",
                     "HS_READER_GROUP":"builders", "HS_ACCESS_TOKEN":"fixture",
                     "HS_BITBAKE_ENDPOINT":ro, "HS_SYNC_PERIOD":"1", "HS_TEST_AUTHORITY":authority,
                     "HS_OIDC_ISSUER":authority+"/issuer", "HS_PORTAL_URL":"https://portal.invalid",
-                    "HS_OIDC_CLIENT":"portal", "HS_OIDC_SECRET":"fixture"}
+                    "HS_OIDC_CLIENT":"portal", "HS_OIDC_SECRET":"fixture",
+                    "HS_ADMIN_SUBJECTS":json.dumps(["operator:17"])}
         # Exercise the binary default on SQLite and an explicit override on PostgreSQL.
         days = 90
         if str(db).startswith("postgres"):
@@ -173,6 +175,74 @@ def check(db, directory):
             assert reader.report_unihash("user", METHOD, digest("ci"), digest("other"))["unihash"] == digest("ci")
             assert publisher.get_unihash(METHOD, "user") is None
             denied(lambda: reader.refresh_token())
+        # Authority is independent of the order in which users first sign in.
+        users = base + "/api/admin/users"
+        stats = base + "/api/stats"
+        assert not listing.json()["admin"] and listing.json()["role"] == "reader"
+        assert listing.json()["devices"][0]["scope"] == "read"
+        assert requests.get(stats, timeout=5).status_code == 401
+        assert requests.get(users, headers=session, timeout=5).status_code == 403
+        action("create", 403, scope="write", label="forbidden")
+        action("rotate", 403, username=first["username"], scope="write")
+        state["other"] = "operator:17"
+        operator = login(base)
+        del state["other"]
+        assert requests.get(url, headers=operator, timeout=5).json()["admin"]
+
+        def roster():
+            return requests.get(users, headers=operator, timeout=5).json()["users"]
+
+        target = next(u for u in roster() if u["subject"] == principal)
+        assert not target["admin"] and target["role"] == "reader"
+
+        def assign(role, headers=operator, status=200):
+            r = requests.post(users, headers=headers, json={"id":target["id"],"role":role}, timeout=8)
+            assert r.status_code == status, r.status_code
+
+        assign("publisher", session, 403)
+        assign("publisher", {"Cookie": operator["Cookie"]}, 403)
+        assign("admin", status=403)
+        assign("publisher")
+        assert requests.get(url, headers=session, timeout=5).json()["role"] == "publisher"
+        assert next(u["role"] for u in roster() if u["subject"] == principal) == "publisher"
+        # An existing token and a new unscoped token remain read-only.
+        default = action("create", label="default")
+        for device in (first, default):
+            with client(mixed, device) as c:
+                assert c.get_user()["permissions"] == ["@read"]
+        write = action("create", label="publisher", scope="write")
+        write = action("rotate", username=write["username"])
+        with client(mixed, write) as c:
+            assert c.get_user()["permissions"] == ["@read", "@report"]
+            c.report_unihash("published", METHOD, digest("published"), digest("published"))
+            assert admin.get_taskhash(METHOD, "published", True)["owner"] == write["username"]
+            denied(lambda: c.new_user("forbidden", ["@all"]))
+        with client(ro, write) as c:
+            assert c.get_user()["permissions"] == ["@read"]
+            c.report_unihash("blocked", METHOD, digest("blocked"), digest("blocked"))
+            assert admin.get_unihash(METHOD, "blocked") is None
+        with client(personal, write) as c:
+            c.report_unihash_equiv("duplicate", METHOD, digest("published"))
+            assert admin.get_unihash(METHOD, "duplicate") == digest("published")
+            assign("reader")
+            denied(lambda: c.get_taskhash(METHOD, "published"))
+        with client(mixed, first) as c:
+            assert c.get_unihash(METHOD, "published") == digest("published")
+        assign("publisher")
+        with client(mixed, write) as c:
+            denied(lambda: c.get_taskhash(METHOD, "published"))
+        assign("reader")
+        action("create", 403, label="blocked", scope="write")
+        action("revoke", username=default["username"])
+        counts = requests.get(stats, headers=session, timeout=8).json()
+        assert set(counts) == {"mappings","outputs","unihashes","methods","asOf"}
+        assert counts["mappings"] >= 4 and counts["methods"] >= 1
+        assert counts["outputs"] >= 3 and counts["unihashes"] >= 3
+        if days == 90:
+            assert (counts["mappings"], counts["outputs"], counts["unihashes"], counts["methods"]) == (4,3,3,1)
+            with sqlite3.connect(db) as c:
+                assert c.execute("SELECT count(*) FROM hs_audit WHERE action='grant-publisher'").fetchone()[0] == 2
+        print("Role assignment, personal reports, read-only cap, demotion and hash counts passed")
         original = session
         state["other"] = str(uuid.uuid4())
         session = login(base)

@@ -324,10 +324,12 @@ pub async fn run(app: &App, w: &mut Wire) -> Result<()> {
             | "get-user"
             | "get-all-users"
             | "become-user" => (),
-            "report-equiv" if !app.opt.read_only && (!user.managed || user.can(app, "@report")) => (),
-            "reset-stats" | "backfill-wait" | "remove" | "gc-mark"
-            | "gc-mark-stream" | "gc-sweep" | "gc-status" | "clean-unused" | "refresh-token"
-            | "set-user-perms" | "new-user" | "delete-user"
+            "report-equiv" if !app.opt.read_only && (!user.managed || user.can(app, "@report")) => {
+                ()
+            }
+            "reset-stats" | "backfill-wait" | "remove" | "gc-mark" | "gc-mark-stream"
+            | "gc-sweep" | "gc-status" | "clean-unused" | "refresh-token" | "set-user-perms"
+            | "new-user" | "delete-user"
                 if !app.opt.read_only && !user.managed =>
             {
                 ()
