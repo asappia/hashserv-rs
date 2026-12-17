@@ -28,21 +28,48 @@ The first explicit map replaces the preset. With no map, existing installations 
 - **ingress.server** selects the public Service by its map key. Set ingress.serverHost and portal.bitbakeEndpoint consistently. Exposing a mixed endpoint also exposes native login to that network. Use split endpoints when writers must stay private. The ingress never forwards to a service solely because it supports writes.
 - **Database access** is determined by endpoint mode. When any read-only endpoint accepts native logins, its database role needs SELECT on users. For stronger separation, use a separate release with an external database and dedicated roles per trust boundary.
 
-No passwords are committed in values. Replace example hostnames, set image.repository and mount credentials from pre-existing Secrets.
+No passwords are committed in values. Replace example hostnames and mount credentials from pre-existing Secrets.
 
-## Build and supply the image
+## Container image
 
-Build on Linux matching the target architecture and Ubuntu 24.04 runtime. Set IMAGE_REPO to your registry path without a tag.
+The chart defaults to `ghcr.io/asappia/hashserv-rs:1.0.1` for Linux amd64. Use a registry pull secret under `imagePullSecrets` if the package requires authentication. Verify the target Kubernetes context before installing.
 
 ```sh
-cargo build --locked --release
+export IMAGE_REPO=ghcr.io/asappia/hashserv-rs
+docker pull "$IMAGE_REPO:1.0.1"
+docker run --rm --read-only "$IMAGE_REPO:1.0.1" --version
+docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE_REPO:1.0.1"
+```
+
+For reproducible deployments, copy the `sha256:…` part after the `@` into `image.digest`. A non-empty digest overrides `image.tag` in all services and migration containers. Clear it explicitly when changing back to a tag.
+
+The runtime uses a pinned Debian 13 distroless CC base, CA certificates and UID/GID 65532. No shell or package manager is included. Pass server options directly. Use the HTTP probes, Kubernetes logs or an authorized debug container for diagnostics. For SQLite in a standalone container, mount a writable data directory for UID 65532 and set an explicit database path.
+
+### Publication policy
+
+CI builds the optimized binary and packages it once. It checks the entrypoint and a temporary SQLite migration under a read-only root filesystem. The Helm test imports the same image archive into kind and disables network pulls for the application. Only the publishing job has package write access. It verifies the archive checksum and image revision after the other checks pass.
+
+| Tag | Meaning |
+|---|---|
+| `sha-<full commit>` | Source revision in a successful main or stable release run |
+| `main` | Rolling build from the default branch |
+| `1.0.1` | Stable version matching a Git tag and the binary inputs in that release |
+| `latest` | Alias updated on publication of a new stable version |
+
+The release tag predates the container workflow. To fill a missing version, CI compares the Cargo files, Rust source, embedded assets, grants and license with the Git tag. Existing version tags are preserved. The OCI revision label identifies the actual packaging commit. Pull requests and feature branches run tests with no registry write access.
+
+### Build a private mirror
+
+For a custom registry, use the following alternative commands from a Linux amd64 build machine matching the Ubuntu 24.04 CI environment. Replace the example registry and use that value of `IMAGE_REPO` in the install commands below.
+
+```sh
+export IMAGE_REPO=registry.example.org/build/hashserv-rs
+cargo build --locked --release --bin hashserv-rs
 docker build -t "$IMAGE_REPO:1.0.1" .
 docker push "$IMAGE_REPO:1.0.1"
 helm lint --strict charts/hashserv-rs
 helm package charts/hashserv-rs
 ```
-
-The chart expects your image. It does not assume that a public registry contains a release. For a development kind cluster use `kind load docker-image hashserv-rs:1.0.1` with a locally tagged image. Use a release build for production. Verify the target Kubernetes context before installing.
 
 ## Secrets
 

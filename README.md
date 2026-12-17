@@ -19,6 +19,14 @@ flowchart TD
 
 Choose the topology that fits the deployment. The Helm chart includes examples for [one native endpoint](deploy/single-values.yaml), [one shared endpoint with SSO](deploy/mixed-values.yaml), [personal publishing](deploy/personal-values.yaml) and [separate read-write and read-only endpoints](deploy/split-values.yaml). Each name, replica count, access mode and authentication policy is independently configurable. The portal is an optional, separate workload.
 
+## Container image
+
+The [GHCR package](https://github.com/asappia/hashserv-rs/pkgs/container/hashserv-rs) runs the optimized binary in a Debian 13 distroless container as UID 65532. CI tests the same Linux amd64 image in kind before publishing. See the [image tags and Helm digest settings](deploy/README.md#container-image).
+
+```sh
+docker run --rm --read-only ghcr.io/asappia/hashserv-rs:1.0.1 --version
+```
+
 ## Personal access
 
 Readers can create read-only tokens. A portal administrator can grant the **Publisher** role to an SSO account. A publisher can then select **Read and write** for a new token. Reports persist only on a read-write endpoint. Removing the role revokes that account's write tokens. The signed-in dashboard also shows the number of task mappings, distinct unihashes, output records and methods. See [roles and token permissions](deploy/identity.md#roles-and-token-permissions).

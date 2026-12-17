@@ -1,6 +1,8 @@
 image:
-  repository: hashserv-rs
+  repository: ghcr.io/asappia/hashserv-rs
   tag: "1.0.1"
+  # Optional immutable sha256 digest. Overrides tag for all hashserv containers.
+  digest: ""
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 postgresql:

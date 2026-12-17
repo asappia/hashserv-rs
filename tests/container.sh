@@ -28,3 +28,19 @@ if grep -E '(^|/)(sh|bash|dash|busybox|apt|apt-get|dpkg|cargo|rustc)$' target/im
 fi
 docker save -o target/hashserv-rs.tar "$image"
 sha256sum target/hashserv-rs.tar
+
+if [[ -n ${GITHUB_OUTPUT:-} ]]; then
+    echo "archive_sha256=$(sha256sum target/hashserv-rs.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+    # Backfill a missing image for an existing stable release only when the
+    # binary inputs and bundled license still match the tag. Never move a tag.
+    tag="refs/tags/v$version"
+    if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF" != "$tag" ]]; then
+        echo "Git tag does not match Cargo.toml" >&2
+        exit 1
+    fi
+    if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+       git show-ref --verify --quiet "$tag" &&
+       git diff --quiet "$tag" HEAD -- .cargo Cargo.toml Cargo.lock build.rs src web deploy/grants.sql LICENSE; then
+        echo "release=$version" >> "$GITHUB_OUTPUT"
+    fi
+fi
