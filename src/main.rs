@@ -267,6 +267,7 @@ fn spawn<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
         };
         let setup = Duration::from_secs(15.min(app.opt.login_seconds));
         if let Ok(Ok(mut wire)) = timeout(setup, init).await {
+            wire.finish(pending.is_none());
             if let Err(e) = rpc::run(&app, &mut wire, pending).await {
                 if app.opt.log.eq_ignore_ascii_case("debug") && e.to_string() != "EOF" {
                     eprintln!("connection ended: {}", e);

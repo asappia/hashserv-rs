@@ -246,3 +246,25 @@ async fn pings_do_not_extend_the_login_deadline() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn login_releases_pending_capacity_and_existing_sessions_keep_working() -> Result<()> {
+    let app = app(&["--max-connections", "4"]).await?;
+    operator(&app).await?;
+    let ip = Some("192.0.2.1".parse()?);
+    let (io, peer) = tokio::io::duplex(4096);
+    spawn(app.clone(), io, false, None, ip);
+    let mut client = Wire::accept(peer, false).await?;
+    client.send("OEHASHEQUIV 1.1").await?;
+    client.send("").await?;
+    let login = json!({"auth":{"username":"operator","token":"test-only"}});
+    client.write(&login).await?;
+    assert_eq!(client.read().await?["result"], true);
+    let (other, _idle) = tokio::io::duplex(128);
+    spawn(app.clone(), other, false, None, ip);
+    assert_eq!(app.slots.available_permits(), 2);
+    assert!(app.admission.admit(ip).is_none());
+    client.write(&json!({"ping":null})).await?;
+    assert_eq!(client.read().await?["alive"], true);
+    Ok(())
+}

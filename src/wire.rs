@@ -117,6 +117,18 @@ impl Wire {
     }
     /// Read one line or WebSocket text message, skipping WebSocket control pings and pongs.
     pub async fn recv(&mut self) -> Result<String> {
+        if let Some(budget) = self.1.clone() {
+            tokio::select! {
+                biased;
+                _ = budget.stalled() => bail!("incomplete request timed out"),
+                r = self.receive() => r,
+            }
+        } else {
+            self.receive().await
+        }
+    }
+
+    async fn receive(&mut self) -> Result<String> {
         match &mut self.0 {
             Transport::Lines(lines) => Ok(lines.next().await.context("EOF")??),
             Transport::Web(ws) => loop {
@@ -133,6 +145,10 @@ impl Wire {
     }
     /// Write one raw streaming response or protocol header.
     pub async fn send(&mut self, s: &str) -> Result<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(30), self.transmit(s)).await?
+    }
+
+    async fn transmit(&mut self, s: &str) -> Result<()> {
         match &mut self.0 {
             Transport::Lines(lines) => lines.send(s.to_owned()).await?,
             Transport::Web(ws) => ws.send(Message::Text(s.into())).await?,
@@ -141,7 +157,7 @@ impl Wire {
     }
     // Reject excessive structural work before allocating a serde_json tree.
     // Long strings (including signature metadata) are a single scalar.
-    fn decode(text: &str) -> Result<Value> {
+    fn decode(text: &str, budget: Option<&Budget>) -> Result<Value> {
         let (mut quoted, mut escape, mut nodes) = (false, false, 0);
         for ch in text.bytes() {
             if escape {
@@ -155,12 +171,15 @@ impl Wire {
                 ensure!(nodes <= 4096, "too many JSON elements");
             }
         }
+        if let Some(budget) = budget {
+            budget.processing(text.len() + nodes * 128)?;
+        }
         Ok(serde_json::from_str(text)?)
     }
 
     /// Decode a JSON request, reassembling line-based chunks when necessary.
     pub async fn read(&mut self) -> Result<Value> {
-        let v = Self::decode(&self.recv().await?)?;
+        let v = Self::decode(&self.recv().await?, self.1.as_ref())?;
         if matches!(self.0, Transport::Lines(_)) && v.get("chunk-stream").is_some() {
             let mut body = String::new();
             loop {
@@ -171,7 +190,7 @@ impl Wire {
                 ensure!(body.len() + s.len() <= MAX, "request too large");
                 body.push_str(&s);
             }
-            Self::decode(&body)
+            Self::decode(&body, self.1.as_ref())
         } else {
             Ok(v)
         }
