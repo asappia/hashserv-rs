@@ -7,6 +7,7 @@ import sqlite3
 import time
 import subprocess
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 
@@ -41,6 +42,10 @@ def stop(self, server):
 
 def start(self, dbpath=None, upstream=None, read_only=False, prefunc=None,
           anon_perms=suite.DEFAULT_ANON_PERMS, admin_username=None, admin_password=None, addr=None):
+    # The stock Unix client uses process-wide chdir for long socket names.
+    # Restore the runner directory after its threads join, before the upstream
+    # fixture removes the temporary socket directory.
+    self.addCleanup(os.chdir, os.getcwd())
     self.server_index += 1
     addr = addr or self.get_server_addr(self.server_index)
     dbpath = dbpath or self.make_dbpath()
@@ -87,7 +92,18 @@ if __name__ == "__main__":
                 suite.TestHashEquivalenceClient):
         for name in unittest.defaultTestLoader.getTestCaseNames(cls):
             tests.addTest(cls(name))
+    # unittest does not propagate exceptions raised by stress workers.
+    worker_errors = []
+    def worker_failure(args):
+        worker_errors.append(args.exc_type.__name__)
+        threading.__excepthook__(args)
+
+    threading.excepthook = worker_failure
     with tempfile.TemporaryDirectory() as work:
+        original = os.getcwd()
         os.chdir(work)
         result = unittest.TextTestRunner(verbosity=2, buffer=True).run(tests)
+        os.chdir(original)
+    if worker_errors:
+        raise RuntimeError(f"Uncaught worker errors: {worker_errors}")
     raise SystemExit(0 if result.wasSuccessful() and not result.skipped and result.testsRun >= 160 else 1)
