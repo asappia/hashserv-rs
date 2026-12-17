@@ -33,8 +33,8 @@ def port():
 
 
 @contextmanager
-def server(db, *opts, env=None, address="127.0.0.1:0"):
-    with subprocess.Popen([BIN, "--database", str(db), "--bind", address, *opts],
+def server(db, *opts, env=None, address="127.0.0.1:0", binary=BIN):
+    with subprocess.Popen([binary, "--database", str(db), "--bind", address, *opts],
                           env={**os.environ, "TOKIO_WORKER_THREADS": "2", **(env or {})},
                           stdout=subprocess.PIPE, text=True) as proc:
         try:

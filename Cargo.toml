@@ -1,6 +1,6 @@
 [package]
 name = "hashserv-rs"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 authors = ["Alessandro Sappia"]
 documentation = "https://asappia.github.io/hashserv-rs/"
@@ -24,6 +24,9 @@ chrono = "0.4"
 clap = { version="4", features=["derive", "env"] }
 futures-util = { version="0.3", features=["sink"] }
 hmac = "0.12"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", features = ["util"] }
 ipnet = "2"
 jsonwebtoken = { version="10", features=["rust_crypto"] }
 rand = "0.8"
@@ -45,7 +48,6 @@ uuid = { version="1", features=["v4"] }
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
 rsa = { version = "0.9", default-features = false, features = ["std"] }
-tower = { version = "0.5", features = ["util"] }
 
 [profile.dev]
 debug = 0

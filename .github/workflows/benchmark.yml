@@ -1,0 +1,94 @@
+name: BitBake performance comparison
+on:
+  workflow_dispatch:
+  push:
+    branches-ignore: [main]
+    paths:
+      - .github/workflows/benchmark.yml
+      - tests/benchmark.py
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: integration
+        ports: [5432:5432]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 3s --health-timeout 3s --health-retries 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: openembedded/bitbake
+          ref: 7f7ae8cd58993a389adbd130b07ea5de8415d2f9
+          path: upstream
+          persist-credentials: false
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target/release
+          key: release-linux-${{ hashFiles('Cargo.lock') }}-v1
+          restore-keys: release-linux-
+      - name: Build current revision
+        run: |
+          cargo build --release --locked --bin hashserv-rs
+          echo "RUST_SERVER=$PWD/target/release/hashserv-rs" >> "$GITHUB_ENV"
+      - name: Verify the public 1.0.2 image from commit 86d1ab6
+        env:
+          IMAGE: ghcr.io/asappia/hashserv-rs
+          VERSION: 1.0.2
+          DIGEST: sha256:8b1879c7b44c4ce5ee414dee7940d06e70d2e5aa40d5a18d75d82dce083b0cae
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$(mktemp -d)"
+          docker pull "$IMAGE@$DIGEST"
+          docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE@$DIGEST" | grep -Fx "$IMAGE@$DIGEST"
+          test "$(docker run --rm --read-only --network none "$IMAGE@$DIGEST" --version)" = "hashserv-rs $VERSION"
+          # All servers run on the host with identical loopback networking.
+          cid=$(docker create "$IMAGE@$DIGEST")
+          trap 'docker rm "$cid" >/dev/null' EXIT
+          docker cp "$cid:/usr/local/bin/hashserv-rs" "$RUNNER_TEMP/hashserv-rs"
+          echo "PREVIOUS_SERVER=$RUNNER_TEMP/hashserv-rs" >> "$GITHUB_ENV"
+      - name: Compare warmed BitBake clients on copies of the same data
+        env:
+          PGHOST: 127.0.0.1
+          PGUSER: postgres
+          PGPASSWORD: integration
+        run: |
+          set -euo pipefail
+          python3 -m venv .venv
+          source .venv/bin/activate
+          pip install websockets==15.0.1 requests "sqlalchemy[asyncio]>=2,<3" asyncpg
+          export PYTHONPATH="$PWD/upstream/lib"
+          mkdir -p target/benchmark
+          {
+            git rev-parse HEAD
+            git -C upstream rev-parse HEAD
+            python -V
+            pip freeze
+            "$PREVIOUS_SERVER" --version
+            "$RUST_SERVER" --version
+            lscpu
+            psql -d postgres -Atc 'SELECT version()'
+            python -c 'import sqlite3; print(sqlite3.sqlite_version)'
+          } > target/benchmark/environment.txt
+          python -u tests/benchmark.py --postgres
+          cat target/benchmark/postgres.md >> "$GITHUB_STEP_SUMMARY"
+          python -u tests/benchmark.py
+          cat target/benchmark/sqlite.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bitbake-performance
+          path: target/benchmark
+          if-no-files-found: warn
+          retention-days: 30

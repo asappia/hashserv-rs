@@ -4,7 +4,7 @@
 
 [Documentation](https://asappia.github.io/hashserv-rs/) · [Illustrated token guide](https://asappia.github.io/hashserv-rs/tokens/) · [Server internals](https://asappia.github.io/hashserv-rs/api/hashserv_rs/) · [Library API](https://asappia.github.io/hashserv-rs/api/hashserv_model/)
 
-Rust hash equivalence server for BitBake. Version 1.0.2 targets the [26 RPCs](compat/Protocol_matrix.csv) of OEHASHEQUIV 1.1 in BitBake 2.20.0. Run one server or a set of independently scaled endpoints. Use native accounts alone or add an SSO portal that issues a scoped credential for each device.
+Rust hash equivalence server for BitBake. Version 1.0.3 targets the [26 RPCs](compat/Protocol_matrix.csv) of OEHASHEQUIV 1.1 in BitBake 2.20.0. Run one server or a set of independently scaled endpoints. Use native accounts alone or add an SSO portal that issues a scoped credential for each device.
 
 ```mermaid
 flowchart TD
@@ -67,9 +67,9 @@ For stock BitBake clients, this is a **drop-in server replacement** when you pre
 
 [Follow the Python-to-Rust migration guide](docs/guide/migration.md) for SQLite, PostgreSQL, Helm, access checks and rollback. With `BB_HASHSERVE = "auto"`, BitBake still runs its own local server.
 
-## Upgrading to 1.0.2
+## Upgrading to 1.0.3
 
-Read the [resource limits and migration notes](docs/guide/security.md) before switching writers. Migrate the database, reapply the portal grants on external PostgreSQL and configure the actual [AKS ingress or Traefik sources](deploy/README.md#aks-ingress). Health probes now use the pod loopback interface. Connection limits apply across devices owned by one identity. The BitBake service still accepts OEHASHEQUIV 1.1 with the existing client credentials.
+From 1.0.2, keep the same schema and BitBake credentials. Check the [handshake and portal limits](docs/guide/security.md) and verify that trusted proxies supply a valid client address on every portal route. Upgrade all replicas to enforce revocation consistently. When upgrading from earlier versions, follow the database migration and grants instructions in the same guide before switching writers.
 
 ## Verification and compatibility limits
 

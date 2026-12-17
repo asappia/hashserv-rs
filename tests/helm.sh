@@ -6,7 +6,7 @@ helm lint --strict "$chart"
 helm template demo "$chart" > /tmp/internal.yaml
 helm template demo "$chart" --set postgresql.mode=external,postgresql.external.host=pg.example.org,postgresql.external.caSecret=db-root > /tmp/external.yaml
 helm template demo "$chart" -f deploy/portal-values.yaml > /tmp/portal.yaml
-helm template demo "$chart" -f deploy/portal-values.yaml --set portal.tokenTTLDays=100,limits.writerRows=9,limits.privateStats=true --set-json 'ingress.trustedProxies=["192.0.2.1"]' > /tmp/portal100.yaml
+helm template demo "$chart" -f deploy/portal-values.yaml --set portal.tokenTTLDays=100,portal.limits.bodyTimeoutSeconds=7,limits.writerRows=9,limits.privateStats=true --set-json 'ingress.trustedProxies=["192.0.2.1"]' > /tmp/portal100.yaml
 if helm template bad "$chart" --set limits.writerRows=0 >/dev/null 2>&1; then exit 1; fi
 if helm template bad "$chart" -f deploy/portal-values.yaml --set portal.tokenTTLDays=0 >/dev/null 2>&1; then exit 1; fi
 if helm template bad "$chart" -f deploy/portal-values.yaml --set portal.adminSubjects=admin >/dev/null 2>&1; then exit 1; fi
@@ -31,6 +31,9 @@ for bad in '[]' '["0.0.0.0/0"]' '["::/0"]'; do
   if helm template bad "$chart" -f deploy/portal-values.yaml --set-json "ingress.trustedProxies=$bad" >/dev/null 2>&1; then exit 1; fi
 done
 if helm template bad "$chart" -f deploy/portal-values.yaml --set ingress.clientHeader=forwarded >/dev/null 2>&1; then exit 1; fi
+for bad in limits.maxPendingHandshakes=0 limits.handshakeTimeoutSeconds=301 portal.limits.maxBodyBytes=0 portal.limits.bodyTimeoutSeconds=3601; do
+  if helm template bad "$chart" -f deploy/portal-values.yaml --set "$bad" >/dev/null 2>&1; then exit 1; fi
+done
 python3 tests/render.py
 if helm template bad "$chart" --set postgresql.mode=external >/dev/null 2>&1; then exit 1; fi
 # Ship the tested revision in main artifacts, even before a stable tag exists.

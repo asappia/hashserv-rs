@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import base64
 import hashlib
 import json
+from http.client import HTTPConnection
 import os
 from pathlib import Path
 import socket
@@ -88,8 +89,11 @@ class Broker(BaseHTTPRequestHandler):
                    302 if mode == "redirect" else 200)
 
 
+PROXY = {"X-Real-IP":"192.0.2.2", "X-Forwarded-For":"192.0.2.2:3322"}
+
+
 def login(base, code="ok"):
-    r = requests.get(base+"/login", headers={"X-Real-IP":"192.0.2.2","X-Forwarded-For":"192.0.2.2:3322"}, allow_redirects=False, timeout=5)
+    r = requests.get(base+"/login", headers=PROXY, allow_redirects=False, timeout=5)
     q = parse_qs(urlsplit(r.headers["location"]).query)
     assert urlsplit(r.headers["location"]).path == "/authorize"
     assert q["code_challenge_method"] == ["S256"]
@@ -97,9 +101,9 @@ def login(base, code="ok"):
     cookie = r.headers["Set-Cookie"].split(";")[0]
     def callback():
         return requests.get(base+"/callback", params={"state":q["state"][0],"code":code},
-                            headers={"Cookie":cookie}, allow_redirects=False, timeout=10)
+                            headers={**PROXY, "Cookie":cookie}, allow_redirects=False, timeout=10)
     wrong = requests.get(base+"/callback", params={"state":"mismatch","code":code},
-                         headers={"Cookie":cookie}, allow_redirects=False, timeout=5)
+                         headers={**PROXY, "Cookie":cookie}, allow_redirects=False, timeout=5)
     assert wrong.status_code == 403
     r = callback()
     if code != "ok":
@@ -109,7 +113,7 @@ def login(base, code="ok"):
     value = r.headers["Set-Cookie"]
     assert all(x in value for x in ("Secure", "HttpOnly", "SameSite=Lax"))
     assert "__Host-hs" in r.cookies and "__Host-hs-login" not in r.cookies
-    h = {"Cookie":"__Host-hs=" + r.cookies["__Host-hs"]}
+    h = {**PROXY, "Cookie":"__Host-hs=" + r.cookies["__Host-hs"]}
     r = requests.get(base+"/api/devices", headers=h, timeout=5)
     assert r.status_code == 200 and r.headers["cache-control"] == "no-store", r.status_code
     h["X-CSRF-Token"] = r.json()["csrf"]
@@ -148,9 +152,22 @@ def check(db, directory):
         settings["HS_TRUSTED_PROXY_IPS"] = json.dumps(["127.0.0.1"])
         ttl = days * 86400
         base = "http://" + enter(server(db, "--portal-bind", "127.0.0.1:0", env=settings))
-        assert requests.get(base, timeout=5).status_code == 200
-        assert requests.get(base+"/ready", timeout=5).status_code == 404
+        assert requests.get(base, headers=PROXY, timeout=5).status_code == 200
+        assert requests.get(base+"/ready", headers=PROXY, timeout=5).status_code == 404
         assert requests.get(base+"/login", allow_redirects=False, timeout=5).status_code == 400
+        # Expect/continue must decline an unsigned POST before reading JSON.
+        conn = HTTPConnection(base.removeprefix("http://"), timeout=5)
+        try:
+            conn.putrequest("POST", "/api/devices")
+            conn.putheader("X-Real-IP", PROXY["X-Real-IP"])
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", "2")
+            conn.putheader("Expect", "100-continue")
+            conn.endheaders()
+            response = conn.getresponse()
+            assert response.status == 403 and response.will_close
+        finally:
+            conn.close()
         # A bounded fixture checks that a second source can complete PKCE and consume its state.
         for n in range(33):
             r = requests.get(base+"/login", headers={"X-Real-IP":"192.0.2.1"},
@@ -171,7 +188,7 @@ def check(db, directory):
                     assert started + ttl <= result["expires"] <= int(time.time()) + ttl
                 return result
 
-        assert requests.post(url, headers={"Cookie":session["Cookie"]}, json={"action":"create"}, timeout=5).status_code == 403
+        assert requests.post(url, headers={**PROXY, "Cookie":session["Cookie"]}, json={"action":"create"}, timeout=5).status_code == 403
         state["mode"] = "redirect"
         action("create", 403, label="refuse unexpected status")
         state["mode"] = "normal"
@@ -191,7 +208,7 @@ def check(db, directory):
         stats = base + "/api/stats"
         assert not listing.json()["admin"] and listing.json()["role"] == "reader"
         assert listing.json()["devices"][0]["scope"] == "read"
-        assert requests.get(stats, timeout=5).status_code == 401
+        assert requests.get(stats, headers=PROXY, timeout=5).status_code == 401
         assert requests.get(users, headers=session, timeout=5).status_code == 403
         action("create", 403, scope="write", label="forbidden")
         action("rotate", 403, username=first["username"], scope="write")
@@ -211,7 +228,7 @@ def check(db, directory):
             assert r.status_code == status, r.status_code
 
         assign("publisher", session, 403)
-        assign("publisher", {"Cookie": operator["Cookie"]}, 403)
+        assign("publisher", {**PROXY, "Cookie": operator["Cookie"]}, 403)
         assign("admin", status=403)
         assign("publisher")
         assert requests.get(url, headers=session, timeout=5).json()["role"] == "publisher"

@@ -47,6 +47,10 @@ limits:
   tokenChangesPerMinute: 30
   deviceRows: 128
   auditRows: 4096
+  maxPendingHandshakes: 64
+  maxPendingHandshakesPerIp: 16
+  maxPendingProxyHandshakes: 32
+  handshakeTimeoutSeconds: 10
   pendingPerIp: 16
   loginSeconds: 15
   inflightBytes: 50331648
@@ -57,6 +61,15 @@ limits:
   totalRows: 5000000
   privateStats: false
 portal:
+  limits:
+    maxConnections: 256
+    maxConnectionsPerIp: 32
+    maxConcurrentRequests: 128
+    headerTimeoutSeconds: 10
+    bodyTimeoutSeconds: 10
+    requestTimeoutSeconds: 30
+    maxBodyBytes: 4096
+    idleTimeoutSeconds: 60
   # Legacy portal-only addresses when ingress is disabled.
   trustedProxyIPs: []
   enabled: false

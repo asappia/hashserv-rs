@@ -190,6 +190,9 @@ jobs:
           # BitBake must create the schema itself, before the first Rust process.
           psql "$TEST_POSTGRES" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hashserv_handover'
           python3 tests/integration.py
+      - name: In-flight revocation on SQLite and PostgreSQL
+        if: matrix.suite == 'database'
+        run: timeout 90 python3 tests/revocation.py
       - name: Portal login, WSS, SSO revocation and token isolation
         if: matrix.suite == 'database'
         run: python3 tests/portal.py

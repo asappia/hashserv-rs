@@ -31,6 +31,7 @@ use std::{
     time::Duration,
 };
 use uuid::Uuid;
+mod transport;
 type Shared = Arc<Portal>;
 #[derive(Clone)]
 /// Short-lived browser session bound to an authorization epoch and CSRF token.
@@ -205,7 +206,7 @@ impl Portal {
             .await;
         Ok(())
     }
-    async fn session(&self, h: &HeaderMap, csrf: bool) -> Result<Session> {
+    fn local_session(&self, h: &HeaderMap, csrf: bool) -> Result<Session> {
         let id = cookie(h, "__Host-hs").context("no session")?;
         let session = self
             .sessions
@@ -218,6 +219,10 @@ impl Portal {
         if csrf {
             ensure!(valid_csrf(h, &session), "CSRF check failed");
         }
+        Ok(session)
+    }
+    async fn session(&self, h: &HeaderMap, csrf: bool) -> Result<Session> {
+        let session = self.local_session(h, csrf)?;
         let grant = sqlx::query(
             "SELECT 1 FROM hs_grants WHERE subject=$1 AND epoch=$2 AND active=1 AND checked>=$3",
         )
@@ -756,19 +761,13 @@ pub async fn serve(
             tokio::time::sleep(period).await;
         }
     });
-    let routes = routes(p);
+    let server = transport::Server::new(p, transport::Limits::load()?);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!("{}", listener.local_addr()?);
-    axum::serve(
-        listener,
-        routes.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(crate::shutdown())
-    .await?;
-    Ok(())
+    server.serve(listener).await
 }
 
-fn routes(p: Shared) -> Router {
+fn routes(p: Shared, max_body: usize) -> Router {
     Router::new().route("/",get(||async{Html(include_str!("../web/index.html"))}))
         .route("/app.js",get(||async{([("content-type","text/javascript")],include_str!("../web/app.js"))}))
         .route("/main.css",get(||async{([("content-type","text/css")],include_str!("../web/main.css"))}))
@@ -776,7 +775,7 @@ fn routes(p: Shared) -> Router {
         .route("/api/devices",get(list).post(change)).route("/logout",post(logout))
         .route("/api/admin/users",get(users).post(set_role))
         .route("/api/stats",get(stats))
-        .layer(DefaultBodyLimit::max(4096))
+        .layer(DefaultBodyLimit::max(max_body))
         .layer(axum::middleware::map_response(|mut r:Response|async move{
             for (k,v) in [("cache-control","no-store"),("referrer-policy","no-referrer"),("x-content-type-options","nosniff"),
                 ("content-security-policy","default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'")]{

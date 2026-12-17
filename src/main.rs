@@ -121,6 +121,14 @@ struct Options {
     trusted_proxy_ips: String,
     #[arg(long, env = "HS_PROXY_HEADER", default_value = "x-real-ip")]
     proxy_header: String,
+    #[arg(long, env = "HS_MAX_PENDING_HANDSHAKES", default_value = "64")]
+    max_pending_handshakes: usize,
+    #[arg(long, env = "HS_MAX_PENDING_HANDSHAKES_PER_IP", default_value = "16")]
+    max_pending_handshakes_per_ip: usize,
+    #[arg(long, env = "HS_MAX_PENDING_PROXY_HANDSHAKES", default_value = "32")]
+    max_pending_proxy_handshakes: usize,
+    #[arg(long, env = "HS_HANDSHAKE_TIMEOUT_SECONDS", default_value = "10", value_parser=clap::value_parser!(u64).range(1..=300))]
+    handshake_timeout_seconds: u64,
     #[arg(long, env = "HS_PENDING_PER_IP", default_value = "16")]
     pending_per_ip: usize,
     #[arg(long, env = "HS_LOGIN_SECONDS", default_value = "15")]
@@ -164,6 +172,7 @@ struct App {
     errors: AtomicU64,
     proxies: proxy::Proxies,
     accounts: Arc<limits::Accounts>,
+    handshakes: Arc<limits::Admission>,
     upgrades: Arc<Semaphore>,
     // Two full 16 MiB records with room for decoding, encoding and transport copies.
     full_replies: Semaphore,
@@ -183,7 +192,14 @@ impl App {
                 opt.connections_per_account,
                 opt.inflight_bytes,
             ),
-            upgrades: Arc::new(Semaphore::new((opt.max_connections / 8).clamp(1, 32))),
+            handshakes: limits::Admission::bounded(
+                opt.max_pending_handshakes.min(opt.max_connections),
+                opt.max_pending_handshakes_per_ip,
+                Duration::from_secs(opt.handshake_timeout_seconds),
+            ),
+            upgrades: Arc::new(Semaphore::new(
+                opt.max_pending_proxy_handshakes.min(opt.max_connections),
+            )),
             full_replies: Semaphore::new(2 * wire::REPLY_RESERVATION as usize),
             admission: limits::Admission::new(
                 opt.max_connections,
@@ -353,20 +369,37 @@ fn spawn<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
     } else {
         None
     };
-    let mut pending = if app.anon.is_empty() {
-        let Some(ticket) = app.admission.admit(peer.filter(|_| proxy.is_none())) else {
+    // Bound all WS handshakes before any TLS work, including anonymous
+    // endpoints. Proxies get a separate pool until the source is known.
+    let mut setup_ticket = if ws && proxy.is_none() {
+        let Some(ticket) = app.handshakes.admit(peer) else {
             return;
         };
         Some(ticket)
     } else {
         None
     };
-    let Ok(permit) = app.slots.clone().try_acquire_owned() else {
-        return;
+    let mut pending = if app.anon.is_empty() && proxy.is_none() {
+        let Some(ticket) = app.admission.admit(peer) else {
+            return;
+        };
+        Some(ticket)
+    } else {
+        None
     };
+    let permit = if ws {
+        None
+    } else {
+        let Ok(slot) = app.slots.clone().try_acquire_owned() else {
+            return;
+        };
+        Some(slot)
+    };
+    let start = tokio::time::Instant::now();
+    let deadline =
+        start + Duration::from_secs(app.opt.handshake_timeout_seconds.min(app.opt.login_seconds));
     tokio::spawn(async move {
-        let _hold = permit;
-        let budget = limits::Budget::new(app.inflight.clone(), pending.is_some());
+        let budget = limits::Budget::new(app.inflight.clone(), ws || pending.is_some());
         let init = async {
             let mut client = peer;
             let mut wire = if let Some(ip) = proxy {
@@ -374,8 +407,11 @@ fn spawn<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
                     Some(a) => Wire::proxied(a.accept(io).await?, budget, &app.proxies, ip).await?,
                     None => Wire::proxied(io, budget, &app.proxies, ip).await?,
                 };
-                if let Some(ticket) = pending.as_mut() {
-                    ticket.attribute(actual)?;
+                setup_ticket = Some(app.handshakes.admit(Some(actual)).context("setup limit")?);
+                if app.anon.is_empty() {
+                    let mut ticket = app.admission.admit(Some(actual)).context("login limit")?;
+                    ticket.deadline = start + Duration::from_secs(app.opt.login_seconds);
+                    pending = Some(ticket);
                 }
                 client = Some(actual);
                 wire
@@ -398,8 +434,17 @@ fn spawn<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
             wire.handshake().await?;
             Ok::<_, anyhow::Error>(wire)
         };
-        let setup = Duration::from_secs(15.min(app.opt.login_seconds));
-        if let Ok(Ok(mut wire)) = timeout(setup, init).await {
+        if let Ok(Ok(mut wire)) = tokio::time::timeout_at(deadline, init).await {
+            let _hold = match permit {
+                Some(slot) => slot,
+                None => {
+                    let Ok(slot) = app.slots.clone().try_acquire_owned() else {
+                        return;
+                    };
+                    slot
+                }
+            };
+            drop(setup_ticket);
             wire.finish(pending.is_none());
             let lifetime = Duration::from_secs(app.opt.session_seconds);
             if let Ok(Err(e)) = timeout(lifetime, rpc::run(&app, &mut wire, pending)).await {
@@ -507,6 +552,9 @@ async fn run(opt: Options) -> Result<()> {
     ensure!(
         (1..=65536).contains(&opt.max_connections)
             && opt.pending_per_ip > 0
+            && (1..=65536).contains(&opt.max_pending_handshakes)
+            && (1..=65536).contains(&opt.max_pending_handshakes_per_ip)
+            && (1..=65536).contains(&opt.max_pending_proxy_handshakes)
             && opt.connections_per_account > 0
             && (1..=300).contains(&opt.login_seconds)
             && (1..=Semaphore::MAX_PERMITS).contains(&opt.inflight_bytes),

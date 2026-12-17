@@ -2,10 +2,18 @@
 
 For a first switch from BitBake's Python server, follow the [migration guide](migration.md) for database preparation, access policy and verification.
 
-## Moving to 1.0.2
+## Moving to 1.0.3
+
+**From 1.0.2.** There is no schema change. Keep existing mappings, credentials and client settings. Check the HTTP and handshake limits below and drain old replicas. For external PostgreSQL, the native writer needs SELECT and UPDATE privileges on the users table to lock the authorizing row. The managed reader and portal roles do not need this privilege.
+
+The writer checks the native credential and permissions again inside the report transaction, after any upstream lookup. PostgreSQL holds a shared row lock through commit. SQLite uses its writer lock. If the authorization change commits first, the pending report fails. A change ordered after the report cannot undo that report.
+
+Managed sessions recheck access after upstream lookups and before sending replies. A watchdog checks the database at one-second intervals while waiting for capacity, an upstream server or a blocked client. Revocation takes effect once recorded in the shared database and observed by that replica. Directory reconciliation and database delays also count. Already delivered bytes cannot be recalled.
+
+**From 1.0.1 and earlier**
 
 1. Back up the database, check free space and pause all writers, including upstream caches. Retain the previous image and configuration for rollback.
-2. Run the 1.0.2 binary with `--migrate-only` as the schema owner against the existing database. The Helm writer init container does this for a writer deployment. For separately managed schemas, run the migration before enabling `--no-migrate`. Preserve the permissions in the [deployment guide](https://github.com/asappia/hashserv-rs/blob/main/deploy/README.md).
+2. Run the 1.0.3 binary with `--migrate-only` as the schema owner against the existing database. The Helm writer init container does this for a writer deployment. For separately managed schemas, run the migration before enabling `--no-migrate`. Preserve the permissions in the [deployment guide](https://github.com/asappia/hashserv-rs/blob/main/deploy/README.md).
 3. Use identical storage limits on every writer. Start only upgraded writers and verify a known lookup, a new report, a repeat report and reader access before resuming builds. Check upstream backfill and size the limits against representative signature data.
 4. If reverting, stop all writers first. Restore a consistent snapshot or reconcile writes made since backup before resuming. Older servers and direct SQL imports do not maintain the accounting tables. Avoid overlapping writer versions.
 
@@ -25,6 +33,10 @@ Use the following Helm values under `limits` or set the corresponding environmen
 | `tokenChangesPerMinute` | `HS_TOKEN_CHANGES_PER_MINUTE` | 30 | Successful lifecycle operations per subject in a 60-second window |
 | `deviceRows` | `HS_DEVICE_ROWS` | 128 | Device records per subject, including inactive credentials |
 | `auditRows` | `HS_AUDIT_ROWS` | 4096 | Detailed portal events retained in the database per subject |
+| `maxPendingHandshakes` | `HS_MAX_PENDING_HANDSHAKES` | 64 | WebSocket handshakes per replica, including anonymous access |
+| `maxPendingHandshakesPerIp` | `HS_MAX_PENDING_HANDSHAKES_PER_IP` | 16 | WebSocket handshakes per attributed source |
+| `maxPendingProxyHandshakes` | `HS_MAX_PENDING_PROXY_HANDSHAKES` | 32 | WebSocket upgrades through trusted proxies awaiting attribution |
+| `handshakeTimeoutSeconds` | `HS_HANDSHAKE_TIMEOUT_SECONDS` | 10 | TLS, upgrade and BitBake greeting together, 1–300 seconds |
 | `pendingPerIp` | `HS_PENDING_PER_IP` | 16 | Concurrent pending logins per attributed IPv4 address or IPv6 /64 |
 | `loginSeconds` | `HS_LOGIN_SECONDS` | 15 | Absolute login deadline, 1–300 seconds |
 | `inflightBytes` | `HS_INFLIGHT_BYTES` | 50331648 | Shared receive and JSON processing allowance per process |
@@ -35,9 +47,30 @@ Use the following Helm values under `limits` or set the corresponding environmen
 | `totalRows` | `HS_TOTAL_ROWS` | 5000000 | Rows across writers in the database |
 | `privateStats` | `HS_PRIVATE_STATS` | false | Restrict inventory to portal admins and RPC statistics to database admins |
 
-**Connections.** On endpoints requiring authentication, at most one quarter of connection capacity is pending, with a minimum of one and a maximum of 64. A network source can occupy at most half this pool, rounded down with a minimum of one. Unix sockets share the process pool. Pings cannot refresh the deadline. Handshakes are limited to 15 seconds or the shorter login deadline. Explicit anonymous grants authorize service from the start. Use them only in a trusted environment.
+**Connections.** On endpoints requiring authentication, at most one quarter of connection capacity is pending, with a minimum of one and a maximum of 64. A network source can occupy at most half this pool, rounded down with a minimum of one. Unix sockets share the process pool. Pings cannot refresh the deadline. Handshakes use the shorter of the handshake and login deadlines. WebSockets take a session slot only after the BitBake greeting. Both handshake pools are capped at `maxConnections`. Allow for these additional sockets in the process file descriptor limit. Explicit anonymous grants authorize service from the start. Use them only in a trusted environment.
 
 Once admitted, a principal can use at most half the connection slots and a source at most three quarters, with a minimum of one each. A managed user shares a single allowance across devices. Source limits group IPv6 by /64. A proxied WebSocket upgrade has a separate short-lived cap until the original source is known. Account and source leases last until disconnect. A ping cannot extend the absolute session lifetime. Reconnect with the existing credential while it remains valid. Device credentials still default to 90 days.
+
+### Portal HTTP limits
+
+The following settings live under `portal.limits`. Counts and sizes accept 1–65536. Timeouts accept 1–3600 seconds. The portal speaks HTTP/1.1 behind the TLS terminator.
+
+| Helm key | Variable | Default |
+|---|---|---:|
+| `maxConnections` | `HS_PORTAL_MAX_CONNECTIONS` | 256 |
+| `maxConnectionsPerIp` | `HS_PORTAL_MAX_CONNECTIONS_PER_IP` | 32 |
+| `maxConcurrentRequests` | `HS_PORTAL_MAX_CONCURRENT_REQUESTS` | 128 |
+| `headerTimeoutSeconds` | `HS_PORTAL_HEADER_TIMEOUT_SECONDS` | 10 |
+| `bodyTimeoutSeconds` | `HS_PORTAL_BODY_TIMEOUT_SECONDS` | 10 |
+| `requestTimeoutSeconds` | `HS_PORTAL_REQUEST_TIMEOUT_SECONDS` | 30 |
+| `idleTimeoutSeconds` | `HS_PORTAL_IDLE_TIMEOUT_SECONDS` | 60 |
+| `maxBodyBytes` | `HS_PORTAL_MAX_BODY_BYTES` | 4096 |
+
+The portal limits sockets before parsing headers and checks the session cookie and CSRF token before reading protected POST bodies. The total request deadline includes body reads and handler execution. Timed-out requests and rejected bodies close the connection.
+
+Direct peers share a per-source socket allowance. Trusted proxy connections count against the global socket limit. Every request on a reused connection must carry a valid client address, including assets and callbacks. Configure ingress health probes accordingly. The per-source limit also applies to active requests after attribution. One source can occupy at most half of each attributed pool, with a minimum of one. Use edge limits on all public listeners and tune for shared NAT addresses.
+
+### BitBake payloads
 
 **Input.** The pre-login allowance is 32 KiB including framing and application headers. After login, ordinary 16 MiB message and 64 KiB line limits apply. The shared allowance includes input bytes and an estimate for decoded data. Each subject and each network source is limited to three quarters of the process budget, including partial requests. Structural punctuation outside strings is capped at 4096 elements. Partial reads and blocked writes have a 30-second timeout. Leave memory for TLS, idle connections, responses, runtime and database buffers when setting container limits.
 

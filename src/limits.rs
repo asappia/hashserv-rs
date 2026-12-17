@@ -41,9 +41,13 @@ pub struct Admission {
 
 impl Admission {
     pub fn new(max: usize, per_peer: usize, lifetime: Duration) -> Arc<Self> {
+        Self::bounded((max / 4).clamp(1, 64), per_peer, lifetime)
+    }
+
+    pub fn bounded(capacity: usize, per_peer: usize, lifetime: Duration) -> Arc<Self> {
         Arc::new(Self {
             counts: Mutex::default(),
-            capacity: (max / 4).clamp(1, 64),
+            capacity,
             per_peer,
             lifetime,
         })
@@ -78,29 +82,6 @@ pub struct Pending {
     admission: Arc<Admission>,
     peer: Option<IpAddr>,
     pub deadline: Instant,
-}
-
-impl Pending {
-    /// Move a pre-upgrade ticket without releasing its global slot or deadline.
-    pub fn attribute(&mut self, ip: IpAddr) -> io::Result<()> {
-        let peer = Some(source(ip));
-        let mut state = self.admission.counts.lock().unwrap();
-        let cap = self
-            .admission
-            .per_peer
-            .min((self.admission.capacity / 2).max(1));
-        if state.peers.get(&peer).copied().unwrap_or(0) >= cap {
-            return Err(io::Error::other("pending client limit"));
-        }
-        let n = state.peers.get_mut(&self.peer).unwrap();
-        *n -= 1;
-        if *n == 0 {
-            state.peers.remove(&self.peer);
-        }
-        *state.peers.entry(peer).or_default() += 1;
-        self.peer = peer;
-        Ok(())
-    }
 }
 
 impl Drop for Pending {
@@ -433,22 +414,6 @@ mod tests {
         drop((b, c, other, again));
         assert_eq!(pool.available_permits(), 100);
         assert!(accounts.entries.lock().unwrap().is_empty());
-        Ok(())
-    }
-
-    #[test]
-    fn upgrading_tickets_preserves_capacity_and_time() -> io::Result<()> {
-        let a = Admission::new(16, 1, Duration::from_secs(10));
-        let mut one = a.admit(None).unwrap();
-        let mut two = a.admit(None).unwrap();
-        let deadline = one.deadline;
-        let ip = "192.0.2.1".parse().unwrap();
-        one.attribute(ip)?;
-        assert_eq!(one.deadline, deadline);
-        assert!(two.attribute(ip).is_err());
-        two.attribute("192.0.2.2".parse().unwrap())?;
-        drop((one, two));
-        assert!(a.counts.lock().unwrap().peers.is_empty());
         Ok(())
     }
 }

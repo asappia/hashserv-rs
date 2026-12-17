@@ -268,7 +268,7 @@ impl Db {
 
     /// Record a report and return the winning unihash. A local mapping takes
     /// precedence over an upstream fallback. Cached reports can preserve upstream
-    /// timestamps. Managed writes recheck the actor inside the transaction.
+    /// timestamps. Named writes recheck the actor inside the transaction.
     pub async fn record(
         &self,
         d: &Value,

@@ -92,6 +92,9 @@ pub struct User {
     stamp: String,
     pub managed: bool,
     subject: Option<String>,
+    // Endpoint policy is immutable. Native sessions can inherit anonymous
+    // @report on an explicitly open server, just as in User::can.
+    public_report: bool,
 }
 impl User {
     pub fn account(&self) -> Option<String> {
@@ -124,10 +127,29 @@ impl User {
         age: i64,
     ) -> Result<String> {
         if !self.managed {
-            return Ok(match self.name.as_deref() {
-                Some(name) => format!("native:{name}"),
-                None => "anonymous".into(),
-            });
+            let Some(name) = self.name.as_deref() else {
+                return Ok("anonymous".into());
+            };
+            // Serialize with UPDATE/DELETE until commit. SQLite has already
+            // taken the writer lock in Db::lock. Do not query via the pool.
+            let sql = if pg {
+                "SELECT token,permissions FROM users WHERE username=$1 FOR SHARE"
+            } else {
+                "SELECT token,permissions FROM users WHERE username=$1"
+            };
+            let current = Self::native(tx, name, sql)
+                .await?
+                .context("write access revoked")?;
+            ensure!(
+                self.matches(&current)
+                    && (self.public_report
+                        || current
+                            .perms
+                            .iter()
+                            .any(|p| matches!(p.as_str(), "@report" | "@all"))),
+                "write access revoked"
+            );
+            return Ok(format!("native:{name}"));
         }
         let name = self.name.as_deref().unwrap_or_default();
         if pg {
@@ -185,33 +207,50 @@ impl User {
                 },
                 stamp,
                 managed: true,
+                public_report: false,
             }))
         } else {
-            let row = sqlx::query("SELECT token,permissions FROM users WHERE username=$1")
-                .bind(name)
-                .fetch_optional(&app.db.pool)
-                .await?;
-            let Some(r) = row else { return Ok(None) };
-            Ok(Some(Self {
-                name: Some(name.into()),
-                perms: parse_perms(
-                    r.try_get::<String, _>("permissions")?
-                        .split_whitespace()
-                        .map(String::from)
-                        .collect(),
-                )?,
-                stamp: r.try_get("token")?,
-                managed: false,
-                subject: None,
-            }))
+            let mut conn = app.db.pool.acquire().await?;
+            let sql = "SELECT token,permissions FROM users WHERE username=$1";
+            let mut user = Self::native(&mut conn, name, sql).await?;
+            if let Some(u) = &mut user {
+                u.public_report = app.anon.iter().any(|p| p == "@report");
+            }
+            Ok(user)
         }
+    }
+
+    async fn native(
+        conn: &mut sqlx::AnyConnection,
+        name: &str,
+        sql: &'static str,
+    ) -> Result<Option<Self>> {
+        let row = sqlx::query(sql).bind(name).fetch_optional(conn).await?;
+        let Some(r) = row else { return Ok(None) };
+        Ok(Some(Self {
+            name: Some(name.into()),
+            perms: parse_perms(
+                r.try_get::<String, _>("permissions")?
+                    .split_whitespace()
+                    .map(String::from)
+                    .collect(),
+            )?,
+            stamp: r.try_get("token")?,
+            ..Default::default()
+        }))
+    }
+    fn matches(&self, current: &Self) -> bool {
+        eq(&current.stamp, &self.stamp)
+            && current.perms == self.perms
+            && current.subject == self.subject
+            && current.managed == self.managed
     }
     /// Reject an open session if its verifier or effective permissions have changed.
     pub async fn check(&self, app: &App) -> Result<()> {
         if let Some(name) = &self.name {
             let valid = Self::find(app, name)
                 .await?
-                .is_some_and(|u| eq(&u.stamp, &self.stamp) && u.perms == self.perms);
+                .is_some_and(|u| self.matches(&u));
             ensure!(valid, "Credential expired or revoked");
         }
         Ok(())
@@ -359,4 +398,4 @@ pub async fn bootstrap(app: &App, name: &str, secret: &str) -> Result<()> {
     Ok(())
 }
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

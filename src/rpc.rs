@@ -99,7 +99,7 @@ pub async fn backfill(app: std::sync::Weak<App>, mut rx: mpsc::Receiver<Work>) {
         }
     }
 }
-async fn lookup(app: &App, op: &str, d: &Value) -> Result<Value> {
+async fn lookup(app: &App, user: &User, op: &str, d: &Value) -> Result<Value> {
     let m = field(d, "method")?;
     let t = field(d, "taskhash")?;
     let result = if op == "get-outhash" {
@@ -119,6 +119,9 @@ async fn lookup(app: &App, op: &str, d: &Value) -> Result<Value> {
         return Ok(result);
     }
     let value = upstream(app, op, d).await?;
+    if user.managed {
+        user.check(app).await?;
+    }
     if !value.is_null() && value["unihash"].is_string() {
         app.db.record(&value, None, None, true).await?;
     }
@@ -137,7 +140,7 @@ async fn dispatch(app: &App, user: &mut User, op: &str, d: &Value) -> Result<Val
         _ => user.require(app, "@db-admin")?,
     }
     match op {
-        "get" | "get-outhash" => lookup(app, op, d).await,
+        "get" | "get-outhash" => lookup(app, user, op, d).await,
         "report" | "report-equiv" => {
             let proposed = valid(d)?;
             let (m, t) = (field(d, "method")?, field(d, "taskhash")?);
@@ -156,6 +159,7 @@ async fn dispatch(app: &App, user: &mut User, op: &str, d: &Value) -> Result<Val
                 if app.opt.read_only || !user.can(app, "@report") {
                     lookup(
                         app,
+                        user,
                         "get-outhash",
                         &json!({"method":m,"taskhash":t,"outhash":o}),
                     )
@@ -295,6 +299,9 @@ async fn stream(app: &App, user: &User, w: &mut Wire, op: &str) -> Result<()> {
             })
             .await??;
         }
+        if user.managed {
+            user.check(app).await?;
+        }
         for r in results {
             let miss = if op == "exists-stream" { "false" } else { "" };
             w.send(r.as_deref().unwrap_or(miss)).await?;
@@ -365,9 +372,32 @@ async fn request(app: &App, w: &mut Wire, user: &mut User) -> Result<()> {
             if !app.opt.read_only && !user.managed => {}
         _ => anyhow::bail!("unrecognized command"),
     }
+    // Retain the identity that started this request across asynchronous
+    // dispatch, even if an authentication RPC changes the connection user.
+    let original = user.managed.then(|| user.clone());
+    let work = execute(app, w, user, op, d, original.as_ref());
+    if let Some(u) = &original {
+        tokio::select! {
+            biased;
+            r = watch(app, u) => r,
+            result = work => result,
+        }
+    } else {
+        work.await
+    }
+}
+
+async fn execute(
+    app: &App,
+    w: &mut Wire,
+    user: &mut User,
+    op: &str,
+    d: &Value,
+    original: Option<&User>,
+) -> Result<()> {
     // Reserve before loading output metadata. Hold through the entire write
     // (including chunked replies) so clients cannot queue materialized records.
-    let full = match op.as_str() {
+    let full = match op {
         "get" => d["all"] == true || app.opt.upstream.is_some(),
         "report" => app.opt.read_only || !user.can(app, "@report") || app.opt.upstream.is_some(),
         "get-outhash" | "get-all-users" => true,
@@ -390,10 +420,7 @@ async fn request(app: &App, w: &mut Wire, user: &mut User) -> Result<()> {
     };
     let start = Instant::now();
     let res = if op.ends_with("-stream") {
-        tokio::select! {
-            r=watch(app,user)=>return r,
-            r=stream(app,user,w,op)=>r.map(|_|None)
-        }
+        stream(app, user, w, op).await.map(|_| None)
     } else {
         user.check(app).await?;
         let r = dispatch(app, user, op, d).await;
@@ -406,9 +433,17 @@ async fn request(app: &App, w: &mut Wire, user: &mut User) -> Result<()> {
         }
         r.map(Some)
     };
+    // Check once more even for requests shorter than the polling interval.
+    // The outer watcher also covers blocked writes and error replies.
+    if let Some(u) = original {
+        u.check(app).await?;
+    }
+    if user.managed && matches!(op, "auth" | "become-user") {
+        user.check(app).await?;
+    }
     match res {
         Ok(Some(v)) => {
-            if matches!(op.as_str(), "auth" | "become-user") {
+            if matches!(op, "auth" | "become-user") {
                 w.assign(&app.accounts, user.account().context("missing account")?)?;
             }
             timeout(Duration::from_secs(30), w.write(&v)).await??;
