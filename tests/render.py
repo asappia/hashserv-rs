@@ -29,7 +29,7 @@ for profile, days in (("portal", "90"), ("portal100", "100")):
     assert env["HS_TOTAL_BYTES"]["value"] == "5368709120"
     assert env["HS_WRITER_ROWS"]["value"] == ("9" if days == "100" else "1000000")
     assert env["HS_PRIVATE_STATS"]["value"] == ("true" if days == "100" else "false")
-    assert env["HS_TRUSTED_PROXY_IPS"]["value"] == ('["192.0.2.1"]' if days == "100" else "[]")
+    assert env["HS_TRUSTED_PROXY_IPS"]["value"] == ('["192.0.2.1"]' if days == "100" else '["192.0.2.10"]')
 
 
 def deployments(profile):
@@ -84,3 +84,34 @@ for profile in ("portal", "digest", "migrate"):
             assert security["runAsNonRoot"] and security["runAsUser"] == 65532
             assert security["readOnlyRootFilesystem"] and not security["allowPrivilegeEscalation"]
     assert seen
+for profile in ("internal", "external", "portalonly", "aks-ingress", "aks-traefik"):
+    manifests = resources(profile)
+    for obj in manifests:
+        if obj["kind"] == "Service":
+            assert all(port["port"] != 9090 for port in obj["spec"]["ports"])
+    policies = {obj["metadata"]["name"]: obj["spec"]["ingress"][0]
+                for obj in manifests if obj["kind"] == "NetworkPolicy"}
+    for key, spec in deployments(profile).items():
+        rule = policies["demo-hashserv-" + key]
+        assert all(port["port"] != 9090 for port in rule["ports"])
+        container = spec["template"]["spec"]["containers"][0]
+        assert "--metrics-bind=127.0.0.1:9090" in container["args"]
+        for probe, path in (("readinessProbe", "ready"), ("livenessProbe", "live")):
+            assert container[probe]["exec"]["command"] == ["/usr/local/bin/hashserv-rs","--probe",path]
+        env = {item["name"]: item.get("value") for item in container["env"]}
+        assert env["HS_CONNECTIONS_PER_ACCOUNT"] == "128"
+        if not profile.startswith("aks-") or key == "writer":
+            if key == "writer":
+                assert "HS_TRUSTED_PROXY_IPS" not in env
+            continue
+        assert env["HS_PROXY_HEADER"] == "x-forwarded-for"
+        if profile == "aks-traefik":
+            assert rule["from"][0]["namespaceSelector"]["matchLabels"]["kubernetes.io/metadata.name"] == "traefik"
+            assert rule["from"][0]["podSelector"]["matchLabels"]["app.kubernetes.io/name"] == "traefik"
+            assert env["HS_TRUSTED_PROXY_IPS"] == '["198.51.100.0/26"]'
+        else:
+            assert rule["from"] == [{"ipBlock":{"cidr":"192.0.2.0/26"}}]
+            assert env["HS_TRUSTED_PROXY_IPS"] == '["192.0.2.0/26"]'
+            assert "--live-bind=0.0.0.0:9091" in container["args"]
+            assert 9091 in [item["port"] for item in rule["ports"]]
+print("Private diagnostics, trusted direct ingress and Traefik policy checks passed")

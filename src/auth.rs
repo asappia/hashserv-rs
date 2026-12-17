@@ -7,7 +7,7 @@
 //! transactional check of its device, grant, scope and Publisher role.
 
 use crate::{field, App};
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
@@ -91,8 +91,15 @@ pub struct User {
     perms: Vec<String>,
     stamp: String,
     pub managed: bool,
+    subject: Option<String>,
 }
 impl User {
+    pub fn account(&self) -> Option<String> {
+        self.subject
+            .as_ref()
+            .map(|id| format!("managed:{id}"))
+            .or_else(|| self.name.as_ref().map(|name| format!("native:{name}")))
+    }
     /// Check the user and anonymous grants. User administration requires an explicit grant.
     pub fn can(&self, app: &App, perm: &str) -> bool {
         let allows = |perms: &[String]| perms.iter().any(|p| p == perm || p == "@all");
@@ -168,7 +175,8 @@ impl User {
         if Self::uses_device(app, name) {
             let mut conn = app.db.pool.acquire().await?;
             let device = Self::device(&mut conn, name, app.opt.max_staleness).await?;
-            Ok(device.map(|(stamp, write, _)| Self {
+            Ok(device.map(|(stamp, write, subject)| Self {
+                subject: Some(subject),
                 name: Some(name.into()),
                 perms: if write && !app.opt.read_only {
                     vec!["@read".into(), "@report".into()]
@@ -194,6 +202,7 @@ impl User {
                 )?,
                 stamp: r.try_get("token")?,
                 managed: false,
+                subject: None,
             }))
         }
     }
@@ -211,6 +220,7 @@ impl User {
     pub async fn authenticate(&mut self, app: &App, d: &Value) -> Result<Value> {
         let name = field(d, "username")?;
         let secret = field(d, "token")?;
+        ensure!(name.len() <= 1024, "username too long");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let account = Self::find(app, name).await?;
         let stamp = account.as_ref().map(|u| u.stamp.as_str());
@@ -239,6 +249,7 @@ impl User {
             .or(own)
             .unwrap_or("")
             .to_string();
+        ensure!(name.len() <= 1024, "username too long");
         if !(matches!(op, "refresh-token" | "delete-user" | "get-user") && own == Some(&name)) {
             self.require(app, "@user-admin")?;
         }
@@ -265,17 +276,25 @@ impl User {
             }
             "get-all-users" => {
                 let mut users = vec![];
-                for r in sqlx::query("SELECT username,permissions FROM users ORDER BY username")
-                    .fetch_all(pool)
-                    .await?
-                {
+                use futures_util::TryStreamExt;
+                let mut remaining = 16 * 1024 * 1024usize;
+                let mut rows =
+                    sqlx::query("SELECT username,permissions FROM users ORDER BY username")
+                        .fetch(pool);
+                while let Some(r) = rows.try_next().await? {
                     let p = parse_perms(
                         r.try_get::<String, _>("permissions")?
                             .split_whitespace()
                             .map(String::from)
                             .collect(),
                     )?;
-                    users.push(json!({"username":r.try_get::<String,_>("username")?,"permissions":expanded(&p)}));
+                    let username = r.try_get::<String, _>("username")?;
+                    let charge =
+                        512 + username.len() + p.iter().map(|s| 64 + s.len()).sum::<usize>();
+                    remaining = remaining
+                        .checked_sub(charge)
+                        .context("account list too large")?;
+                    users.push(json!({"username":username,"permissions":expanded(&p)}));
                 }
                 return Ok(json!({"users":users}));
             }
@@ -332,7 +351,7 @@ impl User {
 /// Create or reset a native administrator using the supplied password.
 pub async fn bootstrap(app: &App, name: &str, secret: &str) -> Result<()> {
     ensure!(
-        !secret.is_empty() && !name.is_empty() && !app.opt.read_only,
+        !secret.is_empty() && !name.is_empty() && name.len() <= 1024 && !app.opt.read_only,
         "invalid bootstrap configuration"
     );
     sqlx::query("INSERT INTO users(username,permissions,token) VALUES($1,'@all',$2) ON CONFLICT(username) DO UPDATE SET permissions='@all',token=excluded.token")

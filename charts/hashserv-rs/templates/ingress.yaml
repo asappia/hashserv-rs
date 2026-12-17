@@ -1,5 +1,11 @@
 {{- $ing := .Values.ingress -}}
 {{- if $ing.enabled }}
+{{- if or (not (kindIs "slice" $ing.trustedProxies)) (empty $ing.trustedProxies) }}{{ fail "ingress.trustedProxies must list the actual proxy addresses or dedicated CIDRs" }}{{ end }}
+{{- if not (has $ing.clientHeader (list "x-forwarded-for" "x-real-ip")) }}{{ fail "invalid ingress.clientHeader" }}{{ end }}
+{{- if and $ing.controllerLabels (not $ing.controllerNamespace) }}{{ fail "set ingress.controllerNamespace" }}{{ end }}
+{{- range $source := $ing.trustedProxies }}
+{{- if or (not (kindIs "string" $source)) (empty $source) (hasSuffix "/0" $source) }}{{ fail "invalid proxy network" }}{{ end }}
+{{- end }}
 {{- $host := default $ing.readerHost $ing.serverHost -}}
 {{- $servers := include "hs.servers" . | fromYaml -}}
 {{- if and $ing.server (not (hasKey $servers $ing.server)) }}{{ fail "ingress.server must name a configured endpoint" }}{{ end -}}

@@ -149,3 +149,23 @@ async fn incomplete_body_expires_but_an_idle_authenticated_client_survives() -> 
     other.processing(2048)?;
     Ok(())
 }
+
+#[tokio::test]
+async fn fragmented_large_websocket_reply_is_one_text_message() -> Result<()> {
+    use tokio_tungstenite::tungstenite::Message;
+    let (a, b) = duplex(4096);
+    let (server, client) = tokio::join!(
+        Wire::accept(a, true),
+        tokio_tungstenite::client_async("ws://localhost/", b)
+    );
+    let mut wire = server?;
+    let (mut client, _) = client?;
+    let response = json!({"sig":"台é".repeat(35000)});
+    let (sent, reply) = tokio::join!(wire.write(&response), client.next());
+    sent?;
+    let Message::Text(data) = reply.unwrap()? else {
+        panic!("text expected")
+    };
+    assert_eq!(serde_json::from_str::<Value>(&data)?, response);
+    Ok(())
+}

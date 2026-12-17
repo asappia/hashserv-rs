@@ -80,6 +80,29 @@ pub struct Pending {
     pub deadline: Instant,
 }
 
+impl Pending {
+    /// Move a pre-upgrade ticket without releasing its global slot or deadline.
+    pub fn attribute(&mut self, ip: IpAddr) -> io::Result<()> {
+        let peer = Some(source(ip));
+        let mut state = self.admission.counts.lock().unwrap();
+        let cap = self
+            .admission
+            .per_peer
+            .min((self.admission.capacity / 2).max(1));
+        if state.peers.get(&peer).copied().unwrap_or(0) >= cap {
+            return Err(io::Error::other("pending client limit"));
+        }
+        let n = state.peers.get_mut(&self.peer).unwrap();
+        *n -= 1;
+        if *n == 0 {
+            state.peers.remove(&self.peer);
+        }
+        *state.peers.entry(peer).or_default() += 1;
+        self.peer = peer;
+        Ok(())
+    }
+}
+
 impl Drop for Pending {
     fn drop(&mut self) {
         let mut state = self.admission.counts.lock().unwrap();
@@ -92,11 +115,79 @@ impl Drop for Pending {
     }
 }
 
+/// Live session and byte allowances shared by all credentials of a subject.
+struct Entry {
+    count: usize,
+    pool: Arc<Semaphore>,
+    replies: Arc<Semaphore>,
+}
+pub struct Accounts {
+    sources: usize,
+    entries: Mutex<HashMap<String, Entry>>,
+    connections: usize,
+    bytes: usize,
+}
+impl Accounts {
+    pub fn new(total: usize, per_account: usize, bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            entries: Mutex::default(),
+            sources: (total - total.div_ceil(4)).max(1),
+            connections: per_account.min((total / 2).max(1)),
+            bytes: (bytes - bytes.div_ceil(4)).max(1),
+        })
+    }
+
+    fn acquire(self: &Arc<Self>, key: String) -> io::Result<Active> {
+        let mut entries = self.entries.lock().unwrap();
+        let cap = if key.starts_with("source:") {
+            self.sources
+        } else {
+            self.connections
+        };
+        let entry = entries.entry(key.clone()).or_insert_with(|| Entry {
+            count: 0,
+            pool: Arc::new(Semaphore::new(self.bytes)),
+            replies: Arc::new(Semaphore::new(1)),
+        });
+        if entry.count >= cap {
+            return Err(io::Error::other("account session limit"));
+        }
+        entry.count += 1;
+        let pool = entry.pool.clone();
+        Ok(Active {
+            accounts: self.clone(),
+            replies: entry.replies.clone(),
+            key,
+            pool: pool.clone(),
+            held: pool.clone().try_acquire_many_owned(0).unwrap(),
+        })
+    }
+}
+struct Active {
+    replies: Arc<Semaphore>,
+    accounts: Arc<Accounts>,
+    key: String,
+    pool: Arc<Semaphore>,
+    held: OwnedSemaphorePermit,
+}
+impl Drop for Active {
+    fn drop(&mut self) {
+        let mut entries = self.accounts.entries.lock().unwrap();
+        let count = &mut entries.get_mut(&self.key).unwrap().count;
+        *count -= 1;
+        if *count == 0 {
+            entries.remove(&self.key);
+        }
+    }
+}
+
 /// Charge bytes below framing, including fragmented WS frames and TCP chunks.
 /// The small unauthenticated allowance spans headers and all pre-login RPCs.
 pub const PRE_AUTH: usize = 32 * 1024;
 struct Usage {
     pending: bool,
+    active: Option<Active>,
+    source: Option<Active>,
     held: OwnedSemaphorePermit,
     received: usize,
     started: Option<Instant>,
@@ -113,11 +204,36 @@ impl Budget {
             pool,
             state: Arc::new(Mutex::new(Usage {
                 pending,
+                active: None,
+                source: None,
                 held,
                 received: 0,
                 started: None,
             })),
         }
+    }
+
+    pub fn bind_source(&self, accounts: &Arc<Accounts>, peer: IpAddr) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        state.source = Some(accounts.acquire(format!("source:{}", source(peer)))?);
+        Ok(())
+    }
+
+    pub fn replies(&self) -> Option<Arc<Semaphore>> {
+        self.state
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .map(|a| a.replies.clone())
+    }
+
+    pub fn assign(&self, accounts: &Arc<Accounts>, key: String) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.active.as_ref().is_none_or(|a| a.key != key) {
+            state.active = Some(accounts.acquire(key)?);
+        }
+        Ok(())
     }
 
     fn charge(&self, bytes: usize) -> io::Result<()> {
@@ -141,11 +257,21 @@ impl Budget {
             state.received += bytes;
             state.started.get_or_insert_with(Instant::now);
         }
+        let amount = u32::try_from(bytes).map_err(io::Error::other)?;
         let permit = self
             .pool
             .clone()
-            .try_acquire_many_owned(bytes as u32)
+            .try_acquire_many_owned(amount)
             .map_err(|_| io::Error::other("receive budget exhausted"))?;
+        let Usage { active, source, .. } = &mut *state;
+        for active in [active, source].into_iter().flatten() {
+            let part = active
+                .pool
+                .clone()
+                .try_acquire_many_owned(amount)
+                .map_err(|_| io::Error::other("account receive limit"))?;
+            active.held.merge(part);
+        }
         state.held.merge(permit);
         Ok(())
     }
@@ -169,6 +295,11 @@ impl Budget {
             state.pending = false;
         }
         if !state.pending {
+            let Usage { active, source, .. } = &mut *state;
+            for active in [active, source].into_iter().flatten() {
+                let n = active.held.num_permits();
+                drop(active.held.split(n));
+            }
             state.received = 0;
             state.started = None;
             let n = state.held.num_permits();
@@ -252,5 +383,44 @@ mod tests {
         a.finish(false);
         drop(b);
         assert_eq!(pool.available_permits(), 12);
+    }
+
+    #[test]
+    fn accounts_share_memory_and_sessions_but_keep_a_reserve() -> io::Result<()> {
+        let accounts = Accounts::new(4, 10, 100);
+        let pool = Arc::new(Semaphore::new(100));
+        let make = || Budget::new(pool.clone(), false);
+        let (first, second, other) = (make(), make(), make());
+        first.assign(&accounts, "alice".into())?;
+        second.assign(&accounts, "alice".into())?;
+        second.assign(&accounts, "alice".into())?;
+        assert!(other.assign(&accounts, "alice".into()).is_err());
+        other.assign(&accounts, "bob".into())?;
+        first.charge(50)?;
+        second.processing(25)?;
+        assert!(second.charge(1).is_err());
+        other.charge(25)?;
+        first.finish(true);
+        second.charge(50)?;
+        drop((first, second, other));
+        assert!(accounts.entries.lock().unwrap().is_empty());
+        assert_eq!(pool.available_permits(), 100);
+        Ok(())
+    }
+
+    #[test]
+    fn upgrading_tickets_preserves_capacity_and_time() -> io::Result<()> {
+        let a = Admission::new(16, 1, Duration::from_secs(10));
+        let mut one = a.admit(None).unwrap();
+        let mut two = a.admit(None).unwrap();
+        let deadline = one.deadline;
+        let ip = "192.0.2.1".parse().unwrap();
+        one.attribute(ip)?;
+        assert_eq!(one.deadline, deadline);
+        assert!(two.attribute(ip).is_err());
+        two.attribute("192.0.2.2".parse().unwrap())?;
+        drop((one, two));
+        assert!(a.counts.lock().unwrap().peers.is_empty());
+        Ok(())
     }
 }

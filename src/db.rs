@@ -141,6 +141,9 @@ impl Db {
             sqlx::query(&format!("CREATE TABLE IF NOT EXISTS {table} (id {id}, {fields})")).execute(&mut *tx).await?;
         }
         for sql in [
+            "CREATE TABLE IF NOT EXISTS hs_lifecycle (subject TEXT PRIMARY KEY REFERENCES hs_grants(subject), since BIGINT NOT NULL, changes BIGINT NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS hs_audit_rollup (subject TEXT NOT NULL, action TEXT NOT NULL, events BIGINT NOT NULL, last_at BIGINT NOT NULL, PRIMARY KEY(subject,action))",
+            "CREATE INDEX IF NOT EXISTS hs_audit_subject ON hs_audit(subject)",
             "CREATE TABLE IF NOT EXISTS hs_charges (kind TEXT NOT NULL, record_id BIGINT NOT NULL, principal TEXT NOT NULL, cost BIGINT NOT NULL, PRIMARY KEY(kind,record_id))",
             "CREATE TABLE IF NOT EXISTS hs_usage (principal TEXT PRIMARY KEY, cost BIGINT NOT NULL, records BIGINT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS hs_publishers (subject TEXT PRIMARY KEY REFERENCES hs_grants(subject))",

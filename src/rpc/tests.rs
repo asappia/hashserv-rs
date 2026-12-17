@@ -306,3 +306,39 @@ async fn stats_do_not_publish_login_latency_and_can_be_private() -> Result<()> {
         .is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn full_responses_hold_capacity_until_the_write_completes_or_is_cancelled() -> Result<()> {
+    use crate::limits::Budget;
+    use crate::wire::REPLY_RESERVATION;
+    let app = app(&[]).await?;
+    let mut user = operator(&app).await?;
+    let data = json!({"method":"test","taskhash":"a","outhash":"out","unihash":"a".repeat(64),"outhash_siginfo":"x".repeat(65536)});
+    dispatch(&app, &mut user, "report", &data).await?;
+    let (a, b) = tokio::io::duplex(512);
+    let budget = Budget::new(app.inflight.clone(), false);
+    budget.assign(&app.accounts, user.account().unwrap())?;
+    let mut peer = Wire::bounded(a, false, budget.clone()).await?;
+    let mut client = Wire::accept(b, false).await?;
+    client
+        .write(&json!({"get":{"method":"test","taskhash":"a","all":true}}))
+        .await?;
+    let cap = app.full_replies.available_permits();
+    let local = budget.replies().unwrap();
+    {
+        let work = request(&app, &mut peer, &mut user);
+        tokio::pin!(work);
+        tokio::select! {
+            res=&mut work=>panic!("unexpected completion {res:?}"),
+            header=client.recv()=>assert_eq!(header?,r#"{"chunk-stream":null}"#)
+        }
+        assert_eq!(
+            app.full_replies.available_permits(),
+            cap - REPLY_RESERVATION as usize
+        );
+        assert_eq!(local.available_permits(), 0);
+    }
+    assert_eq!(app.full_replies.available_permits(), cap);
+    assert_eq!(local.available_permits(), 1);
+    Ok(())
+}

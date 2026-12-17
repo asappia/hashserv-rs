@@ -15,12 +15,27 @@ use tokio::{
     net::{TcpStream, UnixStream},
 };
 use tokio_tungstenite::{
-    accept_async_with_config, connect_async,
+    accept_async_with_config, accept_hdr_async_with_config, connect_async,
     tungstenite::{protocol::WebSocketConfig, Error, Message},
 };
 use tokio_util::codec::{Framed, LinesCodec};
 
+struct Reply(Vec<u8>);
+impl std::io::Write for Reply {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() > MAX - self.0.len() {
+            return Err(std::io::Error::other("reply too large"));
+        }
+        self.0.extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 const MAX: usize = 16 * 1024 * 1024;
+/// Worst-case record, JSON tree, encoded bytes and transport scratch.
+pub const REPLY_RESERVATION: u32 = 4 * MAX as u32;
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 trait Web: Stream<Item = Result<Message, Error>> + Sink<Message, Error = Error> + Unpin + Send {}
@@ -35,6 +50,74 @@ enum Transport {
 /// One bidirectional transport with JSON and plain-text modes.
 pub struct Wire(Transport, Option<Budget>);
 impl Wire {
+    pub fn bind_source(
+        &self,
+        accounts: &std::sync::Arc<crate::limits::Accounts>,
+        ip: std::net::IpAddr,
+    ) -> Result<()> {
+        if let Some(budget) = &self.1 {
+            budget.bind_source(accounts, ip)?;
+        }
+        Ok(())
+    }
+    pub async fn reply_slot(&mut self) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        if let Some(pool) = self.1.as_ref().and_then(Budget::replies) {
+            return Ok(Some(pool.acquire_owned().await?));
+        }
+        Ok(None)
+    }
+    pub fn assign(
+        &self,
+        accounts: &std::sync::Arc<crate::limits::Accounts>,
+        key: String,
+    ) -> Result<()> {
+        if let Some(budget) = &self.1 {
+            budget.assign(accounts, key)?;
+        }
+        Ok(())
+    }
+
+    fn config() -> WebSocketConfig {
+        WebSocketConfig::default()
+            .read_buffer_size(8192)
+            .write_buffer_size(8192)
+            .max_message_size(Some(MAX))
+            .max_frame_size(Some(MAX))
+    }
+
+    /// Resolve the source at HTTP upgrade, before any BitBake messages.
+    pub async fn proxied<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+        io: T,
+        budget: Budget,
+        proxies: &crate::proxy::Proxies,
+        peer: std::net::IpAddr,
+    ) -> Result<(Self, std::net::IpAddr)> {
+        use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request};
+        let mut client = None;
+        #[allow(clippy::result_large_err)]
+        let resolve = |req: &Request, response| {
+            client = proxies.client(peer, req.headers());
+            match client {
+                Some(_) => Ok(response),
+                None => {
+                    let mut r = ErrorResponse::new(None);
+                    *r.status_mut() = axum::http::StatusCode::BAD_REQUEST;
+                    Err(r)
+                }
+            }
+        };
+        let ws = accept_hdr_async_with_config(
+            Metered(io, budget.clone()),
+            resolve,
+            Some(Self::config()),
+        )
+        .await?;
+        Ok((
+            Self(Transport::Web(Box::new(ws)), Some(budget)),
+            client.context("missing client address")?,
+        ))
+    }
+
     pub async fn bounded<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         io: T,
         ws: bool,
@@ -57,11 +140,7 @@ impl Wire {
         ws: bool,
     ) -> Result<Self> {
         let transport = if ws {
-            let cfg = WebSocketConfig::default()
-                .read_buffer_size(8192)
-                .write_buffer_size(8192)
-                .max_message_size(Some(MAX))
-                .max_frame_size(Some(MAX));
+            let cfg = Self::config();
             Transport::Web(Box::new(accept_async_with_config(io, Some(cfg)).await?))
         } else {
             Transport::Lines(Framed::new(
@@ -151,6 +230,22 @@ impl Wire {
     async fn transmit(&mut self, s: &str) -> Result<()> {
         match &mut self.0 {
             Transport::Lines(lines) => lines.send(s.to_owned()).await?,
+            Transport::Web(ws) if s.len() > 32768 => {
+                // One logical text message. Keep tungstenite's per-connection
+                // write buffer small even after many different large lookups.
+                use tokio_tungstenite::tungstenite::protocol::frame::{
+                    coding::{Data, OpCode},
+                    Frame,
+                };
+                let mut chunks = s.as_bytes().chunks(32768).peekable();
+                let mut kind = Data::Text;
+                while let Some(part) = chunks.next() {
+                    let frame =
+                        Frame::message(part.to_vec(), OpCode::Data(kind), chunks.peek().is_none());
+                    ws.send(Message::Frame(frame)).await?;
+                    kind = Data::Continue;
+                }
+            }
             Transport::Web(ws) => ws.send(Message::Text(s.into())).await?,
         }
         Ok(())
@@ -197,8 +292,11 @@ impl Wire {
     }
     /// Serialize JSON, preserving UTF-8 and trailing whitespace across chunk boundaries.
     pub async fn write(&mut self, v: &Value) -> Result<()> {
-        let text = serde_json::to_string(v)?;
-        ensure!(text.len() <= MAX, "reply too large");
+        // Refuse oversized encodings during serialization, before an
+        // escaping-heavy value can allocate an unconstrained string.
+        let mut buffer = Reply(Vec::new());
+        serde_json::to_writer(&mut buffer, v)?;
+        let text = String::from_utf8(buffer.0)?;
         if matches!(self.0, Transport::Lines(_)) && text.len() >= 32767 {
             self.send(r#"{"chunk-stream":null}"#).await?;
             let mut rest = text.as_str();

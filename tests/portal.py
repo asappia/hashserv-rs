@@ -89,7 +89,7 @@ class Broker(BaseHTTPRequestHandler):
 
 
 def login(base, code="ok"):
-    r = requests.get(base+"/login", headers={"X-Real-IP":"192.0.2.2"}, allow_redirects=False, timeout=5)
+    r = requests.get(base+"/login", headers={"X-Real-IP":"192.0.2.2","X-Forwarded-For":"192.0.2.2:3322"}, allow_redirects=False, timeout=5)
     q = parse_qs(urlsplit(r.headers["location"]).query)
     assert urlsplit(r.headers["location"]).path == "/authorize"
     assert q["code_challenge_method"] == ["S256"]
@@ -98,9 +98,12 @@ def login(base, code="ok"):
     def callback():
         return requests.get(base+"/callback", params={"state":q["state"][0],"code":code},
                             headers={"Cookie":cookie}, allow_redirects=False, timeout=10)
+    wrong = requests.get(base+"/callback", params={"state":"mismatch","code":code},
+                         headers={"Cookie":cookie}, allow_redirects=False, timeout=5)
+    assert wrong.status_code == 403
     r = callback()
     if code != "ok":
-        assert r.status_code == 403
+        assert r.status_code == 403 and callback().status_code == 403
         return
     assert r.status_code == 303 and callback().status_code == 403
     value = r.headers["Set-Cookie"]
@@ -146,6 +149,8 @@ def check(db, directory):
         ttl = days * 86400
         base = "http://" + enter(server(db, "--portal-bind", "127.0.0.1:0", env=settings))
         assert requests.get(base, timeout=5).status_code == 200
+        assert requests.get(base+"/ready", timeout=5).status_code == 404
+        assert requests.get(base+"/login", allow_redirects=False, timeout=5).status_code == 400
         # A bounded fixture checks that a second source can complete PKCE and consume its state.
         for n in range(33):
             r = requests.get(base+"/login", headers={"X-Real-IP":"192.0.2.1"},
@@ -315,6 +320,27 @@ def check(db, directory):
             with sqlite3.connect(db) as c:
                 assert first["token"] not in "\n".join(c.iterdump())
                 assert c.execute("SELECT count(*) FROM hs_audit WHERE action='deny'").fetchone()[0] >= 3
+        # A second worker shares the DB and starts a new subject with tiny limits.
+        state["other"] = str(uuid.uuid4())
+        limited = {**settings, "HS_TOKEN_CHANGES_PER_MINUTE":"4", "HS_DEVICE_ROWS":"1",
+                   "HS_AUDIT_ROWS":"2", "HS_PROXY_HEADER":"x-forwarded-for"}
+        address = "http://" + enter(server(db, "--portal-bind", "127.0.0.1:0", env=limited))
+        for j in range(32):
+            headers = {"X-Forwarded-For":f"203.0.113.{j}, 192.0.2.1:1234"}
+            assert requests.get(address+"/login",headers=headers,allow_redirects=False,timeout=5).status_code == 303
+        assert requests.get(address+"/login", headers=headers, allow_redirects=False, timeout=5).status_code == 429
+        url=address+"/api/devices"
+        session=login(address)
+        old=action("create",label="old")
+        action("revoke",username=old["username"])
+        replacement=action("create",label="replacement")
+        assert old["username"] != replacement["username"]
+        action("rotate",username=replacement["username"])
+        action("rotate",403,username=replacement["username"])
+        action("revoke",username=replacement["username"])
+        assert requests.get(url,headers=session,timeout=5).json()["devices"] == []
+        del state["other"]
+        print("Proxy attribution, state preservation, durable token limits and revocation passed")
         print(f"{days}-day token issuance and rotation passed")
         print(settings["HS_ACCESS_MODE"], "OIDC, CSRF, WSS, revocation, stale data and mixed access passed")
 

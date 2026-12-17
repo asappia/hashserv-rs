@@ -1,0 +1,12 @@
+# Replace the example ingress pod subnet and confirm the controller selectors.
+ingress:
+  enabled: true
+  className: traefik
+  trustedProxies: ["198.51.100.0/26"]
+  clientHeader: x-forwarded-for
+  controllerNamespace: traefik
+  controllerLabels:
+    app.kubernetes.io/name: traefik
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.tls: "true"

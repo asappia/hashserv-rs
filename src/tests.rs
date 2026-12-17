@@ -45,7 +45,7 @@ fn incompatible_server_options_are_rejected() {
 pub(crate) async fn app(args: &[&str]) -> Result<Arc<App>> {
     let opt = Options::try_parse_from(["hashserv-rs"].into_iter().chain(args.iter().copied()))?;
     let db = db::Db::open(":memory:", false, true).await?;
-    Ok(App::new(db, opt, vec![], vec![42; 32]))
+    App::new(db, opt, vec![], vec![42; 32])
 }
 
 #[tokio::test]
@@ -121,7 +121,7 @@ async fn readiness_depends_on_storage_but_liveness_does_not() -> Result<()> {
     };
     use tower::ServiceExt;
     let server = app(&[]).await?;
-    let router = metrics_routes(server.clone());
+    let router = metrics_routes(server.db.clone(), Some(server.clone()), true, None)?;
     let get = |path: &str| {
         router
             .clone()
@@ -266,5 +266,121 @@ async fn login_releases_pending_capacity_and_existing_sessions_keep_working() ->
     assert!(app.admission.admit(ip).is_none());
     client.write(&json!({"ping":null})).await?;
     assert_eq!(client.read().await?["alive"], true);
+    Ok(())
+}
+
+#[tokio::test]
+async fn telemetry_requires_a_secret_off_loopback() -> Result<()> {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let app = app(&[]).await?;
+    let routes = |token| metrics_routes(app.db.clone(), Some(app.clone()), false, token);
+    assert!(routes(None).is_err());
+    assert!(routes(Some("short".into())).is_err());
+    let token = auth::random();
+    let router = routes(Some(token.clone()))?;
+    for path in ["/ready", "/metrics"] {
+        for bearer in [None, Some("wrong"), Some(token.as_str())] {
+            let mut req = Request::get(path);
+            if let Some(s) = bearer {
+                req = req.header("authorization", format!("Bearer {s}"));
+            }
+            let res = router.clone().oneshot(req.body(Body::empty())?).await?;
+            assert_eq!(
+                res.status(),
+                if bearer == Some(&token) {
+                    StatusCode::OK
+                } else {
+                    StatusCode::UNAUTHORIZED
+                }
+            );
+        }
+    }
+    assert_eq!(
+        router
+            .oneshot(Request::get("/live").body(Body::empty())?)
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    Ok(())
+}
+
+#[test]
+fn log_classification_never_includes_protocol_values() {
+    let detail = anyhow::anyhow!("fixture\r\n\u{1b} private");
+    assert_eq!(debug_reason(&detail), "protocol or authorization error");
+    assert_eq!(
+        debug_reason(&std::io::Error::other("fixture").into()),
+        "I/O error"
+    );
+}
+
+#[tokio::test]
+async fn live_leases_isolate_principals_across_logins() -> Result<()> {
+    let server = app(&["--max-connections", "12", "--connections-per-account", "1"]).await?;
+    operator(&server).await?;
+    auth::bootstrap(&server, "other", "test-only").await?;
+    let login = |name: &'static str| {
+        let server = server.clone();
+        async move {
+            let (io, peer) = tokio::io::duplex(4096);
+            spawn(server, io, false, None, Some("192.0.2.3".parse()?));
+            let mut client = Wire::accept(peer, false).await?;
+            client.send("OEHASHEQUIV 1.1").await?;
+            client.send("").await?;
+            client
+                .write(&json!({"auth":{"username":name,"token":"test-only"}}))
+                .await?;
+            ensure!(client.read().await?["result"] == true);
+            Ok::<_, anyhow::Error>(client)
+        }
+    };
+    let first = login("operator").await?;
+    assert!(login("operator").await.is_err());
+    let mut other = login("other").await?;
+    drop(first);
+    other.write(&json!({"ping":null})).await?;
+    assert_eq!(other.read().await?["alive"], true);
+    let _again = login("operator").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ws_upgrades_attribute_pending_logins_before_protocol_greeting() -> Result<()> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{
+        client_async,
+        tungstenite::{client::IntoClientRequest, Message},
+    };
+    let app = app(&[
+        "--pending-per-ip",
+        "1",
+        "--trusted-proxy-ips",
+        r#"["192.0.2.0/24"]"#,
+        "--proxy-header",
+        "x-forwarded-for",
+    ])
+    .await?;
+    let connect = |addr: &'static str| {
+        let app = app.clone();
+        async move {
+            let (a, b) = tokio::io::duplex(8192);
+            spawn(app, a, true, None, Some("192.0.2.10".parse()?));
+            let mut req = "ws://localhost/".into_client_request()?;
+            req.headers_mut().insert("x-forwarded-for", addr.parse()?);
+            let (mut client, _) = client_async(req, b).await?;
+            for line in ["OEHASHEQUIV 1.1", "needs-headers: true", ""] {
+                client.send(Message::text(line)).await?;
+            }
+            let ok = client.next().await.context("no header reply")??;
+            ensure!(ok.to_text()?.is_empty());
+            Ok::<_, anyhow::Error>(client)
+        }
+    };
+    let _first = connect("198.51.100.1:4321").await?;
+    assert!(connect("198.51.100.2, 198.51.100.1:6789").await.is_err());
+    let _second = connect("198.51.100.2").await?;
+    assert!(connect("unknown").await.is_err());
     Ok(())
 }
