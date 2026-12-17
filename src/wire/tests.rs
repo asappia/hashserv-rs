@@ -89,7 +89,7 @@ async fn websocket_skips_control_frames_and_rejects_binary_payloads() -> Result<
 async fn limits_apply_before_chunk_reassembly_and_websocket_decoding() -> Result<()> {
     use std::sync::Arc;
     use tokio::sync::Semaphore;
-    let bytes = Arc::new(Semaphore::new(64));
+    let bytes = Arc::new(Semaphore::new(1024));
     let (mut peer, server) = duplex(128);
     let mut wire = Wire::bounded(server, false, Budget::new(bytes.clone(), true)).await?;
     peer.write_all(b"{\"chunk-stream\":null}\n").await?;
@@ -98,10 +98,10 @@ async fn limits_apply_before_chunk_reassembly_and_websocket_decoding() -> Result
     };
     let handle = tokio::spawn(work);
     tokio::task::yield_now().await;
-    assert!(bytes.available_permits() < 64);
+    assert!(bytes.available_permits() < 1024);
     handle.abort();
     assert!(handle.await.unwrap_err().is_cancelled());
-    assert_eq!(bytes.available_permits(), 64);
+    assert_eq!(bytes.available_permits(), 1024);
 
     let pool = Arc::new(Semaphore::new(128 * 1024));
     let (a, b) = duplex(65536);
@@ -121,6 +121,31 @@ async fn limits_apply_before_chunk_reassembly_and_websocket_decoding() -> Result
 #[test]
 fn structural_limit_allows_long_metadata_but_rejects_unbounded_trees() {
     let plain = json!({"info":"{}[],:\\\"".repeat(8192)});
-    assert_eq!(Wire::decode(&plain.to_string()).unwrap(), plain);
-    assert!(Wire::decode(&json!(vec![0; 4200]).to_string()).is_err());
+    assert_eq!(Wire::decode(&plain.to_string(), None).unwrap(), plain);
+    assert!(Wire::decode(&json!(vec![0; 4200]).to_string(), None).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn incomplete_body_expires_but_an_idle_authenticated_client_survives() -> Result<()> {
+    use std::sync::Arc;
+    use tokio::sync::Semaphore;
+    use tokio::time::{timeout, Duration};
+    let pool = Arc::new(Semaphore::new(2048));
+    let (mut peer, server) = duplex(128);
+    let mut wire = Wire::bounded(server, false, Budget::new(pool.clone(), false)).await?;
+    assert!(timeout(Duration::from_secs(60), wire.read()).await.is_err());
+    peer.write_all(b"{\"chunk-stream\":null}\n").await?;
+    let error = wire.read().await.unwrap_err();
+    assert!(error.to_string().contains("timed out"));
+    drop(wire);
+    assert_eq!(pool.available_permits(), 2048);
+    let budget = Budget::new(pool.clone(), true);
+    let other = Budget::new(pool.clone(), true);
+    let object = r#"{"ping":null}"#;
+    Wire::decode(object, Some(&budget))?;
+    assert!(pool.available_permits() < 2048 - object.len());
+    assert!(other.processing(2048).is_err());
+    drop(budget);
+    other.processing(2048)?;
+    Ok(())
 }

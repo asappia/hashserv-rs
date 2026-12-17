@@ -89,7 +89,7 @@ class Broker(BaseHTTPRequestHandler):
 
 
 def login(base, code="ok"):
-    r = requests.get(base+"/login", allow_redirects=False, timeout=5)
+    r = requests.get(base+"/login", headers={"X-Real-IP":"192.0.2.2"}, allow_redirects=False, timeout=5)
     q = parse_qs(urlsplit(r.headers["location"]).query)
     assert urlsplit(r.headers["location"]).path == "/authorize"
     assert q["code_challenge_method"] == ["S256"]
@@ -142,9 +142,15 @@ def check(db, directory):
             days = 100
             settings.update(HS_ACCESS_MODE="policy", HS_ACCESS_URL=authority+"/access")
             settings["HS_TOKEN_TTL_DAYS"] = str(days)
+        settings["HS_TRUSTED_PROXY_IPS"] = json.dumps(["127.0.0.1"])
         ttl = days * 86400
         base = "http://" + enter(server(db, "--portal-bind", "127.0.0.1:0", env=settings))
         assert requests.get(base, timeout=5).status_code == 200
+        # A bounded fixture checks that a second source can complete PKCE and consume its state.
+        for n in range(33):
+            r = requests.get(base+"/login", headers={"X-Real-IP":"192.0.2.1"},
+                             allow_redirects=False, timeout=5)
+            assert r.status_code == (303 if n < 32 else 429)
         for mode in ("nonce","azp","no-sub","aud","iss","signature","expired"):
             login(base, mode)
         session = login(base)

@@ -98,6 +98,8 @@ pub const PRE_AUTH: usize = 32 * 1024;
 struct Usage {
     pending: bool,
     held: OwnedSemaphorePermit,
+    received: usize,
+    started: Option<Instant>,
 }
 #[derive(Clone)]
 pub struct Budget {
@@ -109,14 +111,35 @@ impl Budget {
         let held = pool.clone().try_acquire_many_owned(0).unwrap();
         Self {
             pool,
-            state: Arc::new(Mutex::new(Usage { pending, held })),
+            state: Arc::new(Mutex::new(Usage {
+                pending,
+                held,
+                received: 0,
+                started: None,
+            })),
         }
     }
 
     fn charge(&self, bytes: usize) -> io::Result<()> {
+        self.reserve(bytes, true)
+    }
+
+    /// Keep room for a decoded copy and structural nodes until dispatch ends.
+    pub fn processing(&self, bytes: usize) -> io::Result<()> {
+        self.reserve(bytes, false)
+    }
+
+    fn reserve(&self, bytes: usize, network: bool) -> io::Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
         let mut state = self.state.lock().unwrap();
-        if state.pending && bytes + state.held.num_permits() > PRE_AUTH {
-            return Err(io::Error::other("login input limit"));
+        if network {
+            if state.pending && bytes + state.received > PRE_AUTH {
+                return Err(io::Error::other("login input limit"));
+            }
+            state.received += bytes;
+            state.started.get_or_insert_with(Instant::now);
         }
         let permit = self
             .pool
@@ -127,12 +150,27 @@ impl Budget {
         Ok(())
     }
 
+    /// Bound partial frames independently of the long idle wait between RPCs.
+    pub async fn stalled(&self) {
+        let span = Duration::from_secs(30);
+        loop {
+            let start = self.state.lock().unwrap().started;
+            let deadline = start.unwrap_or_else(Instant::now) + span;
+            if deadline <= Instant::now() {
+                return;
+            }
+            tokio::time::sleep_until(deadline).await;
+        }
+    }
+
     pub fn finish(&self, authorized: bool) {
         let mut state = self.state.lock().unwrap();
         if authorized {
             state.pending = false;
         }
         if !state.pending {
+            state.received = 0;
+            state.started = None;
             let n = state.held.num_permits();
             drop(state.held.split(n));
         }

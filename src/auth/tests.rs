@@ -193,7 +193,9 @@ async fn managed_devices_and_rotation_share_the_subjects_quota() -> Result<()> {
     let app = crate::tests::app(&["--mixed-auth"]).await?;
     let first = managed(&app).await?;
     let row = json!({"method":"m","taskhash":"first","unihash":"a".repeat(64)});
-    app.db.record(&row, Some((&first, 180)), None, false).await?;
+    app.db
+        .record(&row, Some((&first, 180)), None, false)
+        .await?;
     sqlx::query(
         "INSERT INTO hs_devices(username,subject,label,verifier,expires)
          SELECT 'dev-b',subject,'other',$1,expires FROM hs_devices WHERE username='dev-a'",
