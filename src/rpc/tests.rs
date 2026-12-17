@@ -93,7 +93,15 @@ async fn streams_preserve_order_and_return_to_rpc_after_end() -> Result<()> {
     }
     client.write(&json!({"exists-stream":null})).await?;
     let absent = "f".repeat(64);
-    for line in [hash.as_str(), absent.as_str(), "END"] {
+    let short = "e".repeat(40);
+    let shorter = "d".repeat(30);
+    for line in [
+        hash.as_str(),
+        absent.as_str(),
+        short.as_str(),
+        shorter.as_str(),
+        "END",
+    ] {
         client.send(line).await?;
     }
     client.write(&json!({"gc-mark-stream":null})).await?;
@@ -107,10 +115,13 @@ async fn streams_preserve_order_and_return_to_rpc_after_end() -> Result<()> {
     assert_eq!(err.unwrap_err().to_string(), "invalid request");
     drop(peer);
     assert_eq!(client.read().await?["result"], true);
-    for expected in [[hash.as_str(), "", "ok"], ["true", "false", "ok"]] {
+    for expected in [
+        [hash.as_str(), "", "ok"].as_slice(),
+        ["true", "false", "false", "false", "ok"].as_slice(),
+    ] {
         assert_eq!(client.read().await?, "ok");
         for line in expected {
-            assert_eq!(client.recv().await?, line);
+            assert_eq!(client.recv().await?, *line);
         }
     }
     assert_eq!(client.read().await?, "ok");
