@@ -55,6 +55,9 @@ def viewport(browser, width, height):
                 assert box["height"] >= 44
         page.screenshot(path=out/f"{width}-{state}.png",full_page=True)
 
+    page.add_init_script("""Object.defineProperty(navigator, 'clipboard', {
+        value: {writeText: async text => { window.testClipboard = text; }}
+    });""")
     page.goto(origin)
     expect(page.get_by_text("Sign in with SAML",exact=False)).to_be_visible()
     check_layout("login")
@@ -65,6 +68,8 @@ def viewport(browser, width, height):
     expect(page.locator("#secret")).to_contain_text("create"*11)
     expect(page.locator(".device")).to_have_count(1)
     check_layout("issued")
+    page.get_by_text("Copy .netrc line").click()
+    assert page.evaluate("window.testClipboard") == f"machine {endpoint} login {name} password " + "create"*11
     page.get_by_text("I’ve saved it").click()
     expect(page.locator("#secret")).to_have_text("")
     page.get_by_role("button", name="Rotate").click()

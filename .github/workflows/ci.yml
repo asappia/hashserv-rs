@@ -72,6 +72,12 @@ jobs:
           pip install websockets==15.0.1 requests "PyJWT[crypto]>=2.10,<3" pyyaml
           echo "PYTHONPATH=$PWD/upstream/lib" >> "$GITHUB_ENV"
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: BitBake runqueue builds and setscene
+        if: success() || failure()
+        run: |
+          export LANG=en_US.UTF-8
+          export LC_ALL=en_US.UTF-8
+          timeout 180 python3 tests/build.py
       - name: Shared databases, migration, rollback and concurrent writers
         run: python3 tests/integration.py
       - name: Portal login, WSS, Graph revocation and token isolation
@@ -94,15 +100,15 @@ jobs:
           export PYTHONPATH="$PWD/legacy/lib"
           python3 compat/probe.py --server target/debug/hashserv-rs --expect-open denied
           python3 compat/check_wss.py --server target/debug/hashserv-rs
-      - name: BitBake runqueue builds and setscene
-        if: success() || failure()
-        run: |
-          export LANG=en_US.UTF-8
-          export LC_ALL=en_US.UTF-8
-          timeout 180 python3 tests/build.py
       - name: Helm with internal and external PostgreSQL on kind
-        if: always() && !cancelled() && hashFiles('target/debug/hashserv-rs') != ''
+        if: success() || failure()
         run: bash tests/helm.sh
       - name: Run BitBake test cases on Rust processes
         if: success() || failure()
         run: python3 tests/upstream.py
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: helm-chart
+          path: target/hashserv-rs-*.tgz
+          if-no-files-found: error

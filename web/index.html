@@ -17,8 +17,8 @@
 <form id="create"><label for="label">Device name</label>
 <div><input id="label" required maxlength="80" placeholder="e.g. build-laptop"><button class="primary">Create credential</button></div></form>
 <section id="once" hidden><h2>Save this password now</h2>
-<p>Add the first line to <code>~/.netrc</code> and run <code>chmod 600 ~/.netrc</code>. The password will only be displayed once.</p>
-<pre id="secret"></pre><p>Add this line to <code>conf/local.conf</code>.</p><pre id="config"></pre>
+<p>Add the first line to <code>~/.netrc</code> and run <code>chmod 600 ~/.netrc</code>. The password is shown once and hidden after 3 minutes.</p>
+<pre id="secret"></pre><button id="copy">Copy .netrc line</button><p>Add this line to <code>conf/local.conf</code>.</p><pre id="config"></pre>
 <button id="hide">I’ve saved it</button></section>
 <div class="row"><h2>Active devices</h2><button id="all" class="danger">Revoke all</button></div>
 <div id="devices"></div>

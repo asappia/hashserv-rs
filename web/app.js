@@ -1,7 +1,8 @@
 "use strict";
 const el = id => document.getElementById(id);
-let csrf;
+let csrf, hideTimer;
 function clearSecret() {
+  clearTimeout(hideTimer);
   el("secret").textContent = "";
   el("once").hidden = true;
 }
@@ -18,7 +19,9 @@ async function load() {
   csrf = data.csrf;
   el("account").hidden = el("logout").hidden = false;
   el("welcome").hidden = true;
-  el("lifetime").textContent = "New passwords expire in " + Math.ceil(data.ttl / 60) + " minutes.";
+  const hours = data.ttl / 3600;
+  const lifetime = hours === 1 ? "1 hour" : Number.isInteger(hours) ? hours + " hours" : Math.ceil(data.ttl / 60) + " minutes";
+  el("lifetime").textContent = "New passwords expire in " + lifetime + ".";
   el("devices").replaceChildren();
   el("all").hidden = !data.devices.length;
   if (!data.devices.length) el("devices").textContent = "No active credentials.";
@@ -60,6 +63,8 @@ async function change(body, url = "/api/devices") {
     const data = await r.json();
     if (data.token) {
       el("once").hidden = false;
+      hideTimer = setTimeout(clearSecret, 180000);
+      el("copy").textContent = "Copy .netrc line";
       el("secret").textContent = "machine " + data.endpoint + " login " + data.username + " password " + data.token;
       el("config").textContent = 'BB_HASHSERVE = "' + data.endpoint + '"';
       el("label").value = "";
@@ -72,6 +77,14 @@ async function change(body, url = "/api/devices") {
 el("create").onsubmit = e => {
   e.preventDefault();
   change({action:"create", label:el("label").value});
+};
+el("copy").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(el("secret").textContent);
+    el("copy").textContent = "Copied";
+  } catch {
+    el("error").textContent = "Clipboard unavailable. Select and copy the line above.";
+  }
 };
 el("hide").onclick = clearSecret;
 el("logout").onclick = () => change({}, "/logout");

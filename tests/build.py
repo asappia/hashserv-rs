@@ -14,12 +14,19 @@ class Builds(RunQueueTests):
         dbdir = tempfile.TemporaryDirectory()
         self.addCleanup(dbdir.cleanup)
         self.db = Path(dbdir.name) / "build.sqlite"
+        # These local synthetic tasks need to contact the loopback server.
+        # Scope the network flag to the fixture. GitHub-hosted Ubuntu runners
+        # cannot create BitBake's per-task user/network namespaces.
+        self.fixture = Path(dbdir.name) / "runqueue-network.conf"
+        self.fixture.write_text("".join(
+            f'do_{task}{suffix}[network] = "1"\n'
+            for task in self.alltasks + ["populate_lic"] for suffix in ("", "_setscene")))
         self.address = self.enterContext(server(self.db, "--anon-perms", "@read,@report"))
 
-    def run_bitbakecmd(self, *args, **kwargs):
+    def run_bitbakecmd(self, cmd, *args, **kwargs):
         assert kwargs["extraenv"]["BB_HASHSERVE"] == "auto"
         kwargs["extraenv"]["BB_HASHSERVE"] = self.address
-        return super().run_bitbakecmd(*args, **kwargs)
+        return super().run_bitbakecmd([cmd[0], "-R", str(self.fixture), *cmd[1:]], *args, **kwargs)
 
     def tearDown(self):
         with sqlite3.connect(self.db) as db:
