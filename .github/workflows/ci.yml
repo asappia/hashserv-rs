@@ -170,7 +170,12 @@ jobs:
           timeout 180 python3 tests/build.py
       - name: Shared databases, migration, rollback and concurrent writers
         if: matrix.suite == 'database'
-        run: python3 tests/integration.py
+        env:
+          TEST_POSTGRES_HANDOVER: postgres://postgres:integration@127.0.0.1:5432/hashserv_handover
+        run: |
+          # BitBake must create the schema itself, before the first Rust process.
+          psql "$TEST_POSTGRES" -v ON_ERROR_STOP=1 -c 'CREATE DATABASE hashserv_handover'
+          python3 tests/integration.py
       - name: Portal login, WSS, SSO revocation and token isolation
         if: matrix.suite == 'database'
         run: python3 tests/portal.py

@@ -129,13 +129,29 @@ def interoperability(path):
     try:
         with client(reference.address) as admin:
             legacy = admin.new_user("legacy", ["@read", "@report"])
-            admin.report_unihash("first", METHOD, digest("out"), digest("u"))
+            admin.report_unihash("first", METHOD, digest("out"), digest("u"), {"PN":"existing"})
+            before = admin.get_taskhash(METHOD, "first", True)
+            assert before["unihash"] == digest("u") and before["PN"] == "existing"
+            subscriber = admin.new_user("legacy-reader", ["@read"])
     finally:
         reference.process.terminate()
         reference.process.join(10)
-    with server(path) as addr, client(addr, legacy) as c:
-        assert c.get_taskhash(METHOD, "first", True)["unihash"] == digest("u")
+    assert not reference.process.is_alive()
+    # Follow the documented handover, including a second, idempotent migration.
+    for _ in range(2):
+        subprocess.run([BIN, "--migrate-only"], env={**os.environ, "HASHSERVER_DB": str(path)},
+                       check=True, timeout=30)
+    with server(path, "--no-migrate", "--anon-perms", "@none") as addr, client(addr, legacy) as c:
+        after = c.get_taskhash(METHOD, "first", True)
+        for key in ("taskhash", "method", "unihash", "outhash", "owner", "PN"):
+            assert after[key] == before[key], key
+        assert set(c.get_user()["permissions"]) == {"@read", "@report"}
+        with client(addr) as operator:
+            assert operator.get_user()["username"] == "operator"
         assert c.report_unihash("second", METHOD, digest("out"), digest("v"))["unihash"] == digest("u")
+    with server(path, "--read-only", "--no-migrate") as readonly, client(readonly, subscriber) as ro:
+        assert ro.get_user()["permissions"] == ["@read"]
+        assert ro.get_unihash(METHOD, "first") == ro.get_unihash(METHOD, "second") == digest("u")
     reference = hashserv.create_server("127.0.0.1:0", str(path), anon_perms=[])
     reference.serve_as_process()
     try:
@@ -155,6 +171,7 @@ if __name__ == "__main__":
         print("SQLite migration, rollback, restart and two-writer race passed")
         if "TEST_POSTGRES" in os.environ:
             exercise(os.environ["TEST_POSTGRES"])
-            upstream_url = os.environ["TEST_POSTGRES"].replace("postgres://", "postgresql+asyncpg://", 1)
+            handover = os.environ.get("TEST_POSTGRES_HANDOVER", os.environ["TEST_POSTGRES"])
+            upstream_url = handover.replace("postgres://", "postgresql+asyncpg://", 1)
             interoperability(upstream_url)
             print("PostgreSQL restart, two-writer race and SQLAlchemy handover passed")
