@@ -18,13 +18,13 @@ RUSTC_WORKSPACE_WRAPPER="$work/instrument" cargo test --locked --workspace --all
     --lib --bins --no-run --message-format=json-render-diagnostics > "$work/build.json"
 mapfile -t binaries < <(jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' "$work/build.json")
 (( ${#binaries[@]} > 0 ))
-objects=()
+objects=("${binaries[0]}")
 for binary in "${binaries[@]}"; do
     LLVM_PROFILE_FILE="$work/%m-%p.profraw" "$binary"
-    objects+=(-object "$binary")
+    if [[ "$binary" != "${binaries[0]}" ]]; then objects+=(-object "$binary"); fi
 done
 "$tools/llvm-profdata" merge -sparse "$work"/*.profraw -o "$work/unit.profdata"
-args=("${objects[@]}" -instr-profile="$work/unit.profdata" -ignore-filename-regex='(/tests/|/tests\.rs$|/target/|/\.cargo/|^/rustc/)' "$PWD/src")
+args=("${objects[@]}" -instr-profile="$work/unit.profdata" -ignore-filename-regex='(/tests/|/tests\.rs$|/target/|/\.cargo/|^/rustc/)')
 "$tools/llvm-cov" report "${args[@]}" | tee "$out/report.txt"
 "$tools/llvm-cov" export -summary-only "${args[@]}" > "$out/summary.json"
 "$tools/llvm-cov" show -format=html -output-dir="$out/html" "${args[@]}"
