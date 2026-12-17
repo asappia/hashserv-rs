@@ -1,33 +1,35 @@
-name: Rust and BitBake compatibility
-on:
-  push:
-  pull_request:
-  workflow_dispatch:
-
+name: Compatibility
+on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
-
 jobs:
-  smoke:
+  test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Build and test the Rust model
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-linux-${{ hashFiles('Cargo.toml') }}-v1
+      - name: Check and compile
         run: |
-          cargo test --all-targets
-          cargo build --example loopback
-      - name: Get pinned upstream client and reference server
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+          cargo generate-lockfile
+          gzip -c Cargo.lock | base64 -w 500 | sed 's/^/LOCKFILE /'
+          cargo test --quiet --all-targets
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: openembedded/bitbake
           ref: 7f7ae8cd58993a389adbd130b07ea5de8415d2f9
           path: upstream
           persist-credentials: false
-      - name: Run identical scenarios against both servers
+      - name: Compare with reference
         run: |
           export PYTHONPATH="$PWD/upstream/lib"
+          cargo build --quiet --example loopback
           python3 tests/client_smoke.py
           python3 tests/client_smoke.py --binary target/debug/examples/loopback

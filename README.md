@@ -61,3 +61,7 @@ The [architecture](compat/Architecture.md) describes the proposed production ser
 5. Verify real builds, load, migration and rollback before a production release.
 
 This is an independent project. No upstream source or production credentials are bundled.
+
+## License
+
+[GNU General Public License version 2 only](LICENSE) (GPL-2.0-only).
