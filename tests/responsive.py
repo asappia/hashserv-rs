@@ -21,21 +21,42 @@ def viewport(browser, width, height):
     days = 100 if width == 768 else 90
     devices = []
     signed_in = False
+    admin = False
+    role = "reader"
     def route(r):
-        nonlocal signed_in
+        nonlocal signed_in, role
         path = r.request.url.removeprefix(origin)
         if path in ("/","/app.js","/main.css"):
             r.fulfill(path=web/("index.html" if path == "/" else path[1:]))
+        elif path == "/api/stats":
+            assert signed_in
+            r.fulfill(json={"mappings":1234567,"outputs":1190034,"unihashes":832558,
+                            "methods":3,"asOf":1797505200})
+        elif path.startswith("/api/admin/users"):
+            assert signed_in and admin
+            if r.request.method == "GET":
+                r.fulfill(json={"users":[{"id":1,"subject":"build-user:17","role":role,"admin":True},
+                                         {"id":2,"subject":"x"*110,"role":"reader","admin":False}],
+                                "next":None})
+            else:
+                assert r.request.headers["x-csrf-token"] == "fixture"
+                data = r.request.post_data_json
+                assert data["id"] == 1 and data["role"] in ("reader","publisher")
+                role = data["role"]
+                r.fulfill(json={"ok":True})
         elif path == "/api/devices":
             if not signed_in:
                 r.fulfill(status=401)
             elif r.request.method == "GET":
-                r.fulfill(json={"csrf":"fixture","devices":devices,"ttl":days*86400,"endpoint":endpoint})
+                r.fulfill(json={"csrf":"fixture","devices":devices,"ttl":days*86400,
+                                "endpoint":endpoint,"admin":admin,"role":role})
             else:
                 assert r.request.headers["x-csrf-token"] == "fixture"
                 data = json.loads(r.request.post_data)
                 if data["action"] == "create":
-                    devices.append({"label":data["label"],"username":name,"expires":1893456000})
+                    assert data["scope"] == ("write" if role == "publisher" else "read")
+                    devices.append({"label":data["label"],"username":name,"expires":1893456000,
+                                    "scope":data["scope"]})
                 if data["action"] == "rotate":
                     assert data["username"] == name
                 if data["action"] == "revoke":
@@ -49,7 +70,7 @@ def viewport(browser, width, height):
 
     def check_layout(state):
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        for elem in page.locator("button:visible, a:visible, input:visible, pre:visible").all():
+        for elem in page.locator("button:visible, a:visible, input:visible, select:visible, pre:visible").all():
             box = elem.bounding_box()
             assert box["x"] >= 0 and box["x"] + box["width"] <= width + 0.5, (state, width, box)
             if elem.evaluate("e => e.tagName") == "PRE":
@@ -69,10 +90,13 @@ def viewport(browser, width, height):
     signed_in = True
     page.reload()
     expect(page.locator("#lifetime")).to_contain_text(f"{days} days")
+    expect(page.locator("#mappings")).to_have_text("1,234,567")
+    expect(page.locator("#nav")).to_be_hidden()
+    expect(page.locator("#scope")).to_be_hidden()
     page.get_by_label("Device name").fill("build-laptop")
     page.get_by_text("Create credential").click()
     expect(page.locator("#secret")).to_contain_text("create"*11)
-    expect(page.locator(".device")).to_have_count(1)
+    expect(page.locator("#devices .device")).to_have_count(1)
     check_layout("issued")
     page.get_by_text("Copy .netrc line").click()
     assert page.evaluate("window.testClipboard") == f"machine {endpoint} login {name} password " + "create"*11
@@ -82,10 +106,26 @@ def viewport(browser, width, height):
     expect(page.locator("#secret")).to_contain_text("rotate"*11)
     page.get_by_role("button", name="Revoke", exact=True).click()
     expect(page.locator(".device")).to_have_count(0)
+    admin = True
+    page.reload()
+    page.get_by_role("button", name="Manage access").click()
+    expect(page.locator("#users .device")).to_have_count(2)
+    check_layout("roles")
+    page.get_by_role("button", name="Grant write access").first.click()
+    expect(page.get_by_role("button", name="Remove write access")).to_be_visible()
+    page.get_by_role("button", name="My tokens").click()
+    expect(page.locator("#scope")).to_have_value("read")
+    page.get_by_label("Token access").select_option("write")
+    expect(page.locator("#write-note")).to_be_visible()
+    check_layout("publisher")
     page.get_by_label("Device name").fill("A"*80)
     page.get_by_text("Create credential").click()
-    expect(page.locator(".device")).to_have_count(1)
+    expect(page.locator("#devices .device")).to_have_count(1)
+    expect(page.locator("#devices small").first).to_contain_text("Read and write")
     check_layout("long-label")
+    page.get_by_role("button", name="Manage access").click()
+    page.get_by_role("button", name="Remove write access").click()
+    expect(page.get_by_role("button", name="Grant write access")).to_have_count(2)
     assert not errors, errors
     page.close()
     print(f"{width}x{height}: sign in, issue, hide, rotate, revoke, long label and password wrapping passed")
