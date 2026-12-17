@@ -42,7 +42,12 @@ impl Db {
                 !filename.contains('?') && !filename.contains('#'),
                 "use a plain SQLite path"
             );
-            format!("sqlite://{filename}?mode={}", if ro { "ro" } else { "rwc" })
+            if filename == ":memory:" {
+                ensure!(!ro, "an in-memory database cannot be opened read-only");
+                "sqlite::memory:".into()
+            } else {
+                format!("sqlite://{filename}?mode={}", if ro { "ro" } else { "rwc" })
+            }
         };
         if pg {
             let mut parsed = url::Url::parse(&url)?;

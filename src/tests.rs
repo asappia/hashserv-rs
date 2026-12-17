@@ -78,3 +78,11 @@ async fn migration_only_returns_without_starting_a_listener() -> Result<()> {
     timeout(Duration::from_secs(5), run(options)).await??;
     Ok(())
 }
+
+pub(crate) async fn operator(app: &App) -> Result<auth::User> {
+    auth::bootstrap(app, "operator", "test-only").await?;
+    let mut op = auth::User::default();
+    let login = json!({"username":"operator","token":"test-only"});
+    op.authenticate(app, &login).await?;
+    Ok(op)
+}
