@@ -26,6 +26,10 @@ for profile, days in (("portal", "90"), ("portal100", "100")):
     env = {e["name"]: e for e in pod["spec"]["template"]["spec"]["containers"][0]["env"]}
     assert env["HS_TOKEN_TTL_DAYS"]["value"] == days
     assert "HS_TOKEN_TTL" not in env
+    assert env["HS_TOTAL_BYTES"]["value"] == "5368709120"
+    assert env["HS_WRITER_ROWS"]["value"] == ("9" if days == "100" else "1000000")
+    assert env["HS_PRIVATE_STATS"]["value"] == ("true" if days == "100" else "false")
+    assert env["HS_TRUSTED_PROXY_IPS"]["value"] == ('["192.0.2.1"]' if days == "100" else "[]")
 
 
 def deployments(profile):

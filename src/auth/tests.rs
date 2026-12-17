@@ -187,3 +187,42 @@ async fn writes_recheck_grants_and_credentials_inside_the_transaction() -> Resul
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn managed_devices_and_rotation_share_the_subjects_quota() -> Result<()> {
+    let app = crate::tests::app(&["--mixed-auth"]).await?;
+    let first = managed(&app).await?;
+    let row = json!({"method":"m","taskhash":"first","unihash":"a".repeat(64)});
+    app.db.record(&row, Some((&first, 180)), None, false).await?;
+    sqlx::query(
+        "INSERT INTO hs_devices(username,subject,label,verifier,expires)
+         SELECT 'dev-b',subject,'other',$1,expires FROM hs_devices WHERE username='dev-a'",
+    )
+    .bind(verifier(&app.key, "dev-b", "test"))
+    .execute(&app.db.pool)
+    .await?;
+    sqlx::query("INSERT INTO hs_write_tokens(username) VALUES('dev-b')")
+        .execute(&app.db.pool)
+        .await?;
+    let mut second = User::default();
+    let login = json!({"username":"dev-b","token":"test"});
+    second.authenticate(&app, &login).await?;
+    sqlx::query("UPDATE hs_devices SET verifier=$1 WHERE username='dev-a'")
+        .bind(verifier(&app.key, "dev-a", "new"))
+        .execute(&app.db.pool)
+        .await?;
+    assert!(first.check(&app).await.is_err());
+    let mut rotated = User::default();
+    let login = json!({"username":"dev-a","token":"new"});
+    rotated.authenticate(&app, &login).await?;
+    for (t, user) in [("second", second), ("rotated", rotated)] {
+        let row = json!({"method":"m","taskhash":t,"unihash":"a".repeat(64)});
+        app.db.record(&row, Some((&user, 180)), None, false).await?;
+    }
+    let sql = "SELECT records FROM hs_usage WHERE principal<>'total'";
+    let records = sqlx::query_scalar::<_, i64>(sql)
+        .fetch_all(&app.db.pool)
+        .await?;
+    assert_eq!(records, [3]);
+    Ok(())
+}

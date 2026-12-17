@@ -82,8 +82,16 @@ def measure(db, backend):
             assert len(sizes) == 1, "unequal rejection lengths for equal-length names"
             medians = list(map(statistics.median, samples.values()))
             spread = max(medians) - min(medians)
+            # Resample whole rounds to preserve shared scheduler noise between cases.
+            bootstrap = []
+            for _ in range(1000):
+                indexes = rng.choices(range(ROUNDS), k=ROUNDS)
+                resampled = [statistics.median(row[i] for i in indexes) for row in samples.values()]
+                bootstrap.append(max(resampled) - min(resampled))
+            bootstrap.sort()
             print(f"{backend}: {ROUNDS} rounds x {len(cases)} cases; median range "
                   f"{min(medians):.3f}..{max(medians):.3f} ms; spread {spread:.3f} ms; "
+                  f"bootstrap p2.5..p97.5 {bootstrap[25]:.3f}..{bootstrap[974]:.3f} ms; "
                   f"response {sizes.pop()} bytes", flush=True)
             assert spread < 5, "review failure timing or runner noise"
         finally:
