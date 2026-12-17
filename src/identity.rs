@@ -57,7 +57,10 @@ impl Identity {
         Self::from_settings(setting, fixture).await
     }
 
-    async fn from_settings(setting: impl Fn(&str) -> Result<String>, fixture: bool) -> Result<Self> {
+    async fn from_settings(
+        setting: impl Fn(&str) -> Result<String>,
+        fixture: bool,
+    ) -> Result<Self> {
         let issuer = setting("HS_OIDC_ISSUER")?;
         let base = setting("HS_PORTAL_URL")?;
         for addr in [&issuer, &base] {

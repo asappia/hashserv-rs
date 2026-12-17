@@ -178,17 +178,20 @@ fn tls(opt: &Options) -> Result<TlsAcceptor> {
 }
 async fn metrics(app: Arc<App>, bind: &str) -> Result<()> {
     let listener = TcpListener::bind(bind).await?;
-    let db = app.db.clone();
-    let routes=Router::new().route("/live",get(||async{"ok"}))
-        .route("/ready",get(move||async move{
-            if sqlx::query("SELECT 1 FROM unihashes_v3 LIMIT 1").execute(&db.pool).await.is_ok(){StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE}
-        })).route("/metrics",get(move||async move{
-            format!("hashserv_requests_total {}\nhashserv_errors_total {}\nhashserv_connections {}\nhashserv_backfill_pending {}\n",app.requests.load(Ordering::Relaxed),app.errors.load(Ordering::Relaxed),app.opt.max_connections-app.slots.available_permits(),app.queue.max_capacity()-app.queue.capacity())
-        }));
+    let routes = metrics_routes(app);
     tokio::spawn(async move {
         let _ = axum::serve(listener, routes).await;
     });
     Ok(())
+}
+fn metrics_routes(app: Arc<App>) -> Router {
+    let db = app.db.clone();
+    Router::new().route("/live",get(||async{"ok"}))
+        .route("/ready",get(move||async move{
+            if sqlx::query("SELECT 1 FROM unihashes_v3 LIMIT 1").execute(&db.pool).await.is_ok(){StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE}
+        })).route("/metrics",get(move||async move{
+            format!("hashserv_requests_total {}\nhashserv_errors_total {}\nhashserv_connections {}\nhashserv_backfill_pending {}\n",app.requests.load(Ordering::Relaxed),app.errors.load(Ordering::Relaxed),app.opt.max_connections-app.slots.available_permits(),app.queue.max_capacity()-app.queue.capacity())
+        }))
 }
 fn spawn<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
     app: Arc<App>,

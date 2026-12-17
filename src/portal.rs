@@ -590,7 +590,17 @@ pub async fn serve(db: Db, addr: &str, age: i64) -> Result<()> {
             tokio::time::sleep(Duration::from_secs(period as u64)).await;
         }
     });
-    let routes=Router::new().route("/",get(||async{Html(include_str!("../web/index.html"))}))
+    let routes = routes(p);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    println!("{}", listener.local_addr()?);
+    axum::serve(listener, routes)
+        .with_graceful_shutdown(crate::shutdown())
+        .await?;
+    Ok(())
+}
+
+fn routes(p: Shared) -> Router {
+    Router::new().route("/",get(||async{Html(include_str!("../web/index.html"))}))
         .route("/app.js",get(||async{([("content-type","text/javascript")],include_str!("../web/app.js"))}))
         .route("/main.css",get(||async{([("content-type","text/css")],include_str!("../web/main.css"))}))
         .route("/login",get(login)).route("/callback",get(callback))
@@ -607,13 +617,7 @@ pub async fn serve(db: Db, addr: &str, age: i64) -> Result<()> {
                 r.headers_mut().insert(k,v.parse().unwrap());
             }
             r
-        })).with_state(p);
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    println!("{}", listener.local_addr()?);
-    axum::serve(listener, routes)
-        .with_graceful_shutdown(crate::shutdown())
-        .await?;
-    Ok(())
+        })).with_state(p)
 }
 
 #[cfg(test)]

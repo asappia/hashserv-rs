@@ -194,7 +194,7 @@ async fn discovery_binds_metadata_to_the_configured_issuer() -> Result<()> {
 // Each test process signs its own short-lived ID tokens. No credentials on disk.
 pub(crate) async fn signer(id: &mut Identity) -> Result<impl Fn(Value) -> Result<()>> {
     use jsonwebtoken::{encode, EncodingKey, Header};
-    use rsa::{pkcs8::EncodePrivateKey, traits::PublicKeyParts, RsaPrivateKey};
+    use rsa::{pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts, RsaPrivateKey};
     use std::sync::OnceLock;
     static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
     let key = KEY.get_or_init(|| RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap());
@@ -209,14 +209,12 @@ pub(crate) async fn signer(id: &mut Identity) -> Result<impl Fn(Value) -> Result
         .route("/keys", get(move || async move { Json(keys) }))
         .route(
             "/token",
-            post(move || async move {
-                Json(json!({"id_token":issued.lock().unwrap().clone()}))
-            }),
+            post(move || async move { Json(json!({"id_token":issued.lock().unwrap().clone()})) }),
         );
     let root = serve(routes).await?;
     id.keys = root.join("keys")?;
     id.token = root.join("token")?;
-    let signing = EncodingKey::from_rsa_der(key.to_pkcs8_der()?.as_bytes());
+    let signing = EncodingKey::from_rsa_der(key.to_pkcs1_der()?.as_bytes());
     let mut header = Header::new(Algorithm::RS256);
     header.kid = Some("test".into());
     Ok(move |claims| {
