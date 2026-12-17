@@ -359,8 +359,8 @@ impl Portal {
         tx.commit().await?;
         Ok(())
     }
+    /// Cache a shared snapshot for 60 seconds to avoid repeated DISTINCT scans.
     async fn hash_stats(&self) -> Result<Value> {
-        /// One shared snapshot prevents repeated DISTINCT scans on large caches.
         let mut cache = self.stats.lock().await;
         if let Some((at, value)) = cache.as_ref() {
             if at.elapsed() < Duration::from_secs(60) {

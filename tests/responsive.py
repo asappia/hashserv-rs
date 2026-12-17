@@ -56,7 +56,7 @@ def viewport(browser, width, height):
                 data = json.loads(r.request.post_data)
                 if data["action"] == "create":
                     assert data["scope"] == ("write" if role == "publisher" else "read")
-                    devices.append({"label":data["label"],"username":name,"expires":1893456000,
+                    devices.append({"label":data["label"],"username":name,"expires":1797505200 + days*86400,
                                     "scope":data["scope"]})
                 if data["action"] == "rotate":
                     assert data["username"] == name
@@ -76,6 +76,7 @@ def viewport(browser, width, height):
         if state != "admin":
             expect(page.locator("#mappings")).to_have_text("1,234,567")
         if width == 1440 or (width == 390 and state == "devices"):
+            page.mouse.move(0, 0)
             page.locator("main").screenshot(path=out/f"guide-{width}-{state}.png")
 
     def check_layout(state):

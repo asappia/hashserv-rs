@@ -29,7 +29,7 @@ Run the commands in the repository root. The library and binary both resolve to 
 
 ```sh
 cargo doc --locked --no-deps --lib --target-dir target/model
-cargo doc --locked --no-deps --bin hashserv-rs --document-private-items --target-dir target/server
+cargo rustdoc --locked --bin hashserv-rs --target-dir target/server -- --document-private-items
 ```
 
 See the [site build instructions](https://github.com/asappia/hashserv-rs/blob/main/docs/README.md) for the complete guide and browser checks.

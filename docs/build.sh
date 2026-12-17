@@ -22,10 +22,10 @@ build_reference() {
     local section="$1"
     shift
     rm -rf "$CARGO_TARGET_DIR/doc"
-    cargo doc --locked --no-deps "$@"
+    cargo "$@"
     test -s "$CARGO_TARGET_DIR/doc/hashserv_rs/index.html"
     mv "$CARGO_TARGET_DIR/doc" "target/site/api/$section"
 }
-build_reference model --lib
-build_reference server --bin hashserv-rs --document-private-items
+build_reference model doc --locked --no-deps --lib
+build_reference server rustdoc --locked --bin hashserv-rs -- --document-private-items
 python tests/pages.py

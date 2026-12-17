@@ -53,9 +53,8 @@ def check(browser, base, width):
         assert response.ok, route
         expect(page.locator("body")).to_contain_text("2026 Alessandro Sappia")
         if route in references:
-            title = "Server" if "server" in route else "Store"
-            selector = "a.mod" if title == "Server" else "a.struct"
-            expect(page.locator(selector).filter(has_text="rpc" if title == "Server" else title).first).to_be_visible()
+            item = "rpc/index.html" if "server" in route else "struct.Store.html"
+            expect(page.locator(f'main a[href="{item}"]').first).to_be_visible()
             continue
         if width == 1280:
             check_links(page)
