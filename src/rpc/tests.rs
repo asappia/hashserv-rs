@@ -92,7 +92,8 @@ async fn streams_preserve_order_and_return_to_rpc_after_end() -> Result<()> {
         client.send(line).await?;
     }
     client.write(&json!({"exists-stream":null})).await?;
-    for line in [hash.as_str(), "missing", "END"] {
+    let absent = "f".repeat(64);
+    for line in [hash.as_str(), absent.as_str(), "END"] {
         client.send(line).await?;
     }
     client.write(&json!({"gc-mark-stream":null})).await?;
@@ -189,12 +190,13 @@ async fn upstream_stream_forwards_only_misses_and_backfills_metadata() -> Result
     };
     let local = async {
         let (mut client, mut peer) = pair().await?;
-        for line in ["m local", "m remote", "END"] {
+        for line in ["m local", "m remote", "m   remote", "END"] {
             client.send(line).await?;
         }
         stream(&server, &admin, &mut peer, "get-stream").await?;
         assert_eq!(client.read().await?, "ok");
         assert_eq!(client.recv().await?, "a".repeat(64));
+        assert_eq!(client.recv().await?, "b".repeat(64));
         assert_eq!(client.recv().await?, "b".repeat(64));
         assert_eq!(client.recv().await?, "ok");
         dispatch(&server, &mut admin, "backfill-wait", &Value::Null).await?;
@@ -234,7 +236,7 @@ async fn authenticated_upstream_denial_fails_one_drain_without_caching_the_hash(
     };
     let local = async {
         let item = row("m", "remote", &"b".repeat(64));
-        server.queue.send(Work::Fetch(item)).await?;
+        enqueue_backfill(&server, &admin, item)?;
         let drain = dispatch(&server, &mut admin, "backfill-wait", &Value::Null);
         assert_eq!(
             drain.await.unwrap_err().to_string(),
@@ -369,5 +371,61 @@ async fn blocked_reply(personal: bool) -> Result<()> {
     }
     assert_eq!(app.full_replies.available_permits(), cap);
     assert_eq!(local.available_permits(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_websocket_stream_item_never_reaches_native_upstream() -> Result<()> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{client_async, tungstenite::Message};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?.to_string();
+    let server = app(&[
+        "--upstream",
+        &addr,
+        "--upstream-user",
+        "cache",
+        "--upstream-token",
+        "fixture",
+    ])
+    .await?;
+    let mut admin = operator(&server).await?;
+    let login = admin
+        .admin(
+            &server,
+            "new-user",
+            &json!({"username":"reader","permissions":["@read"]}),
+        )
+        .await?;
+    let mut reader = User::default();
+    reader.authenticate(&server, &login).await?;
+    let (a, b) = tokio::io::duplex(65536);
+    let (mut client, mut peer) = tokio::try_join!(
+        async {
+            Ok::<_, anyhow::Error>(client_async("ws://localhost/", a).await?.0)
+        },
+        Wire::accept(b, true)
+    )?;
+    let client_work = async {
+        assert_eq!(
+            client.next().await.context("missing stream greeting")??.into_text()?,
+            "\"ok\""
+        );
+        client.send(Message::Text("invalid\nitem".into())).await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    let server_work = async {
+        let err = stream(&server, &reader, &mut peer, "exists-stream")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("delimiter"));
+        Ok::<(), anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::try_join!(client_work, server_work)
+    })
+    .await??;
+    assert!(timeout(Duration::from_millis(100), listener.accept()).await.is_err());
     Ok(())
 }

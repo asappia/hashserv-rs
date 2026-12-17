@@ -136,7 +136,10 @@ impl Db {
         } else {
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'"
         };
-        let existing = sqlx::query(users_table).fetch_optional(&mut *tx).await?.is_some();
+        let existing = sqlx::query(users_table)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
         for (table,fields) in [
             ("unihashes_v3","method TEXT NOT NULL, taskhash TEXT NOT NULL, unihash TEXT NOT NULL, gc_mark TEXT NOT NULL, UNIQUE(method,taskhash)"),
             ("outhashes_v2",r#"method TEXT NOT NULL, taskhash TEXT NOT NULL, outhash TEXT NOT NULL, created TIMESTAMP, owner TEXT, "PN" TEXT, "PV" TEXT, "PR" TEXT, task TEXT, outhash_siginfo TEXT, UNIQUE(method,taskhash,outhash)"#),

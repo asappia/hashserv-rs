@@ -52,7 +52,7 @@ test -s "$HASHSERVER_DB" || exit 1
 export HASHSERVER_DB='postgresql://db.example.org:5432/hashserv?sslmode=verify-full'
 ```
 
-Remove any administrator bootstrap flags and variables from the permanent service definition as well as the migration command. Bootstrapping an existing administrator resets its credential and grants it full permissions.
+Remove any administrator bootstrap flags and variables from the permanent service definition as well as the migration command. Older releases could reset an existing administrator's credential and grant full permissions during bootstrap. Current releases never bootstrap an existing database or restore a deleted administrator; rotate any credentials retained in legacy bootstrap Secrets and remove those references.
 
 ```sh
 unset HASHSERVER_ADMIN_USER HASHSERVER_ADMIN_PASSWORD HASHSERVER_READ_ONLY HS_PORTAL_BIND

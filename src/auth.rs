@@ -393,7 +393,10 @@ pub async fn bootstrap(app: &App, name: &str, secret: &str) -> Result<()> {
         !secret.is_empty() && !name.is_empty() && name.len() <= 1024 && !app.opt.read_only,
         "invalid bootstrap configuration"
     );
-    ensure!(!app.opt.mixed_auth || !name.starts_with("dev-"), "reserved device namespace");
+    ensure!(
+        !app.opt.mixed_auth || !name.starts_with("dev-"),
+        "reserved device namespace"
+    );
     let mut tx = app.db.pool.begin().await?;
     // This conditional write serializes competing bootstraps on both databases.
     // The marker and account creation commit together, or neither does.

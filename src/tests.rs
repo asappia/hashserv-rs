@@ -320,11 +320,21 @@ fn log_classification_never_includes_protocol_values() {
 async fn live_leases_isolate_principals_across_logins() -> Result<()> {
     let server = app(&["--max-connections", "12", "--connections-per-account", "1"]).await?;
     let mut admin = operator(&server).await?;
-    let other_account = admin.admin(&server, "new-user", &json!({"username":"other","permissions":["@read"]})).await?;
+    let other_account = admin
+        .admin(
+            &server,
+            "new-user",
+            &json!({"username":"other","permissions":["@read"]}),
+        )
+        .await?;
     let other_token = other_account["token"].as_str().unwrap().to_owned();
     let login = |name: &'static str| {
         let server = server.clone();
-        let token = if name == "other" { other_token.clone() } else { "test-only".into() };
+        let token = if name == "other" {
+            other_token.clone()
+        } else {
+            "test-only".into()
+        };
         async move {
             let (io, peer) = tokio::io::duplex(4096);
             spawn(server, io, false, None, Some("192.0.2.3".parse()?));
@@ -445,18 +455,33 @@ async fn anonymous_ws_admission_is_bounded_before_upgrade_without_using_session_
 async fn bootstrap_never_restores_rotated_demoted_or_deleted_administrator() -> Result<()> {
     let app = app(&[]).await?;
     let mut admin = operator(&app).await?;
-    let rotated = admin.admin(&app, "refresh-token", &json!({"username":"operator"})).await?;
+    let rotated = admin
+        .admin(&app, "refresh-token", &json!({"username":"operator"}))
+        .await?;
     auth::bootstrap(&app, "operator", "test-only").await?;
     let mut fresh = auth::User::default();
-    assert!(fresh.authenticate(&app, &json!({"username":"operator","token":"test-only"})).await.is_err());
+    assert!(fresh
+        .authenticate(&app, &json!({"username":"operator","token":"test-only"}))
+        .await
+        .is_err());
     fresh.authenticate(&app, &rotated).await?;
-    admin.admin(&app, "set-user-perms", &json!({"username":"operator","permissions":["@read"]})).await?;
+    admin
+        .admin(
+            &app,
+            "set-user-perms",
+            &json!({"username":"operator","permissions":["@read"]}),
+        )
+        .await?;
     auth::bootstrap(&app, "operator", "test-only").await?;
     fresh.authenticate(&app, &rotated).await?;
     assert!(!fresh.can(&app, "@user-admin"));
-    fresh.admin(&app, "delete-user", &json!({"username":"operator"})).await?;
+    fresh
+        .admin(&app, "delete-user", &json!({"username":"operator"}))
+        .await?;
     auth::bootstrap(&app, "operator", "test-only").await?;
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users").fetch_one(&app.db.pool).await?;
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&app.db.pool)
+        .await?;
     assert_eq!(count, 0);
     Ok(())
 }

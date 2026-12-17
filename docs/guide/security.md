@@ -101,3 +101,7 @@ The portal appends to `hs_audit` until the configured detail budget fills. Furth
 The optimized local service processes known, unknown and revoked fixtures using the normal protocol. Missing accounts use a dummy verifier. Failure delays include credential lookup. The suite checks equal-length, normalized error replies and compares first, middle and last token mismatches. A failure arriving before 990 ms or a spread of at least 5 ms between case medians fails CI. Logs include a bootstrap interval for the spread by resampling complete rounds.
 
 The thresholds catch coarse regressions. Scheduler noise, different workloads and network conditions limit sensitivity. No timing experiment establishes absence of all side channels. Portal tests separately check CSRF failures and access to inventory.
+
+### Upstream backfill admission
+
+A stream forwards each distinct normalized miss once per batch and returns replies in the original input order. The worker shares outstanding full fetches by method and task hash across sessions in the same process. There are at most 512 outstanding fetches per principal (all anonymous users share a principal) and 4096 overall. Admission is nonblocking: a saturated account or process receives a protocol error rather than occupying a queue indefinitely. Retry with backoff. Limits are per writer process, not cluster-wide. A worker rechecks the full local record before contacting upstream. Only valid single-line items cross a native transport boundary.
