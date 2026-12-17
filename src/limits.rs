@@ -184,10 +184,14 @@ mod tests {
         let peer = Some("192.0.2.1".parse().unwrap());
         let first = admission.admit(peer).unwrap();
         assert!(admission.admit(peer).is_none());
-        let second = admission.admit(Some("2001:db8::1".parse().unwrap())).unwrap();
+        let second = admission
+            .admit(Some("2001:db8::1".parse().unwrap()))
+            .unwrap();
         assert!(admission.admit(None).is_none());
         drop(first);
-        assert!(admission.admit(Some("2001:db8::2".parse().unwrap())).is_none());
+        assert!(admission
+            .admit(Some("2001:db8::2".parse().unwrap()))
+            .is_none());
         assert!(admission.admit(peer).is_some());
         drop(second);
         assert!(admission.counts.lock().unwrap().peers.is_empty());

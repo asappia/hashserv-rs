@@ -171,8 +171,14 @@ async fn quota_is_atomic_and_reclaimed_by_maintenance() -> Result<()> {
     assert!(db.full("m", "two", false, false).await?.is_null());
     assert!(db.get("m", "two").await?.is_none());
     let count = "SELECT records FROM hs_usage WHERE principal='total'";
-    assert_eq!(sqlx::query_scalar::<_, i64>(count).fetch_one(&db.pool).await?, 2);
-    db.maintenance("remove", &json!({"where":{"taskhash":"one"}})).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(count)
+            .fetch_one(&db.pool)
+            .await?,
+        2
+    );
+    db.maintenance("remove", &json!({"where":{"taskhash":"one"}}))
+        .await?;
     db.record(&next, None, None, false).await?;
     assert_eq!(db.get("m", "two").await?.unwrap(), "b".repeat(64));
     Ok(())
@@ -191,7 +197,12 @@ async fn quota_counts_utf8_bytes_and_rolls_back_a_global_rejection() -> Result<(
     assert!(db.record(&data, None, None, false).await.is_err());
     for name in ["hs_charges", "hs_usage", "unihashes_v3", "outhashes_v2"] {
         let sql = format!("SELECT COUNT(*) FROM {name}");
-        assert_eq!(sqlx::query_scalar::<_, i64>(&sql).fetch_one(&db.pool).await?, 0);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(&sql)
+                .fetch_one(&db.pool)
+                .await?,
+            0
+        );
     }
     db.quota.total_bytes += 1;
     db.record(&data, None, None, false).await?;

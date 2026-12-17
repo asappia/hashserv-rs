@@ -18,6 +18,8 @@ function showAdmin(open) {
 async function loadStats() {
   try {
     const response = await fetch("/api/stats", {cache:"no-store"});
+    document.querySelector(".inventory").hidden = response.status === 403;
+    if (response.status === 403) return;
     if (!response.ok) throw Error();
     const data = await response.json();
     for (const key of ["mappings", "unihashes", "outputs", "methods"]) {

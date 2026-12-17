@@ -110,7 +110,12 @@ impl User {
     }
     /// Acquire the same grant lock as issuance, rotation, revocation and role
     /// changes. Recheck the verifier after waiting for any upstream response.
-    pub async fn check_write(&self, tx: &mut crate::db::Tx<'_>, pg: bool, age: i64) -> Result<String> {
+    pub async fn check_write(
+        &self,
+        tx: &mut crate::db::Tx<'_>,
+        pg: bool,
+        age: i64,
+    ) -> Result<String> {
         if !self.managed {
             return Ok(match self.name.as_deref() {
                 Some(name) => format!("native:{name}"),
@@ -210,7 +215,10 @@ impl User {
         let account = Self::find(app, name).await?;
         let stamp = account.as_ref().map(|u| u.stamp.as_str());
         let valid = if Self::uses_device(app, name) {
-            eq(&verifier(&app.key, name, secret), stamp.unwrap_or(&app.dummy_managed))
+            eq(
+                &verifier(&app.key, name, secret),
+                stamp.unwrap_or(&app.dummy_managed),
+            )
         } else {
             verify_native(stamp.unwrap_or(&app.dummy_native), secret)
         };

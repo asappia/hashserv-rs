@@ -43,7 +43,12 @@ impl Quota {
         let mut size = 0;
         for (index, &key) in O.iter().enumerate() {
             let s = d[key].as_str().unwrap_or_default();
-            let n = if key == "owner" { owner.unwrap_or(s) } else { s }.len();
+            let n = if key == "owner" {
+                owner.unwrap_or(s)
+            } else {
+                s
+            }
+            .len();
             let max = match index {
                 0..=2 => 1024,
                 8 => self.report,
@@ -73,8 +78,15 @@ impl Quota {
         let principal = format!("{:x}", Sha256::digest(writer.as_bytes()));
         for (kind, id, size) in [("u", mapping, sizes.0), ("o", output, sizes.1)] {
             if let Some(id) = id {
-                sqlx::query("INSERT INTO hs_charges(kind,record_id,principal,cost) VALUES($1,$2,$3,$4)")
-                    .bind(kind).bind(id).bind(&principal).bind(size).execute(&mut **tx).await?;
+                sqlx::query(
+                    "INSERT INTO hs_charges(kind,record_id,principal,cost) VALUES($1,$2,$3,$4)",
+                )
+                .bind(kind)
+                .bind(id)
+                .bind(&principal)
+                .bind(size)
+                .execute(&mut **tx)
+                .await?;
                 count += 1;
                 bytes += size;
             }
@@ -86,7 +98,10 @@ impl Quota {
             (principal.as_str(), self.bytes, self.rows),
             ("total", self.total_bytes, self.total_rows),
         ] {
-            ensure!(bytes <= max_bytes && count <= max_rows, "storage quota exceeded");
+            ensure!(
+                bytes <= max_bytes && count <= max_rows,
+                "storage quota exceeded"
+            );
             let changed = sqlx::query(
                 "INSERT INTO hs_usage(principal,cost,records) VALUES($1,$2,$3)
                  ON CONFLICT(principal) DO UPDATE SET cost=hs_usage.cost+excluded.cost,

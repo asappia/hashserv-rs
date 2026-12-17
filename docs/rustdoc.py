@@ -4,6 +4,7 @@
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
+import re
 
 
 class CheckLinks(HTMLParser):
@@ -51,6 +52,11 @@ for page in root.rglob("*.html"):
         original = content
         for old, new in links.items():
             content = content.replace(f'href="{old}"', f'href="{tracing}{new}"')
+        content = re.sub(
+            r'href="(AsyncRead|AsyncWrite)::(poll_\w+)"',
+            r'href="https://docs.rs/tokio/latest/tokio/io/trait.\1.html#tymethod.\2"',
+            content,
+        )
         if content != original:
             page.write_text(content)
     CheckLinks(page).feed(content)
