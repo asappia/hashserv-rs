@@ -151,3 +151,6 @@ impl Wire {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

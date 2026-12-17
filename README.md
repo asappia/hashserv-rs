@@ -23,6 +23,8 @@ Readers can create read-only tokens. A portal administrator can grant the **Publ
 
 ## Quick start on Linux
 
+Use a Rust toolchain with Cargo, a C compiler, CMake and pkg-config. The TLS server uses the AWS-LC provider in rustls.
+
 ```sh
 cargo build --release --locked
 target/release/hashserv-rs --bind 127.0.0.1:8686 --database ./hashserv.db \
@@ -51,7 +53,7 @@ Bind a Unix socket, a TCP endpoint, `ws://` or `wss://`. Native WSS takes `--tls
 
 ## Verification and compatibility limits
 
-Run `cargo test --locked --all-targets` and the [CI workflow](.github/workflows/ci.yml). The workflow pins both BitBake checkouts. See the [test inventory](tests/README.md) for tests, skipped cases and deployment checks. The original in-memory library and loopback example are fixtures. The binary runs the persistent service.
+The [CI workflow](.github/workflows/ci.yml) checks formatting, runs Rust tests and rejects Clippy warnings. A separate job reports [unit coverage](tests/README.md#rust-checks-and-unit-coverage). The workflow pins both BitBake checkouts. See the [test inventory](tests/README.md) for tests, skipped cases and deployment checks. The original in-memory library and loopback example are fixtures. The binary runs the persistent service.
 
 Anonymous permissions default to `@none`. To reproduce the upstream anonymous defaults in a disposable environment, pass `--anon-perms @read,@report,@db-admin`. Revocation takes effect on existing sessions too. Limits include 16 MiB messages, 64 KiB lines on stream sockets and 512 concurrent connections per process by default. The server uses SQLite for local operation and PostgreSQL for multiple pods. It does not emulate arbitrary SQLAlchemy dialects. Benchmark results are specific to the runner. Passing the pinned tests does not certify all BitBake versions, external identity providers or production workloads.
 

@@ -243,3 +243,6 @@ impl Identity {
             .context("invalid access decision")
     }
 }
+
+#[cfg(test)]
+mod tests;
