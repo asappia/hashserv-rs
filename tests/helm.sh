@@ -8,6 +8,7 @@ helm template demo "$chart" --set postgresql.mode=external,postgresql.external.h
 helm template demo "$chart" -f deploy/portal-values.yaml > /tmp/portal.yaml
 helm template demo "$chart" -f deploy/portal-values.yaml --set portal.tokenTTLDays=100 > /tmp/portal100.yaml
 if helm template bad "$chart" -f deploy/portal-values.yaml --set portal.tokenTTLDays=0 >/dev/null 2>&1; then exit 1; fi
+if helm template bad "$chart" -f deploy/portal-values.yaml --set portal.adminSubjects=admin >/dev/null 2>&1; then exit 1; fi
 helm template demo "$chart" -f deploy/single-values.yaml > /tmp/single.yaml
 helm template demo "$chart" -f deploy/portal-values.yaml -f deploy/mixed-values.yaml --set portal.accessMode=policy > /tmp/mixed.yaml
 helm template demo "$chart" -f deploy/portal-values.yaml -f deploy/split-values.yaml > /tmp/split.yaml

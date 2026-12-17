@@ -276,7 +276,11 @@ def check(db, directory):
         failures = ["disabled","group","deleted","offline"] if days == 90 else ["assignment","offline"]
         for mode in failures:
             session = login(base)
-            device = action("create", label="test")
+            if mode == failures[0]:
+                assign("publisher")
+                device = action("create", label="test", scope="write")
+            else:
+                device = action("create", label="test")
             with client(ro,device) as a, client(mixed,device) as b:
                 for reader in (a,b):
                     assert reader.get_unihash(METHOD, "a") == digest("a")
@@ -287,12 +291,15 @@ def check(db, directory):
                 while requests.get(url, headers=session, timeout=3).status_code == 200:
                     assert time.monotonic()<limit, "grant remained active"
                     time.sleep(0.25)
+                assert requests.get(stats, headers=session, timeout=5).status_code == 401
                 for reader in (a,b):
                     denied(lambda: reader.get_unihash(METHOD, "a"))
                 assert admin.report_unihash(mode, METHOD, digest(mode), digest(mode))["unihash"] == digest(mode)
                 state["mode"] = "normal"
             if mode != "offline":
                 session = login(base)
+                assert requests.get(url, headers=session, timeout=5).json()["role"] == "reader"
+                action("create", 403, label="lost access", scope="write")
                 with client(ro, device) as c:
                     denied(lambda: c.get_taskhash(METHOD, "a"))
         session = login(base)

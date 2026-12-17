@@ -162,6 +162,10 @@ spec:
             {{- if not (regexMatch "^[1-9][0-9]*$" (toString $p.tokenTTLDays)) }}
             {{- fail "portal.tokenTTLDays must be a positive whole number of days" }}
             {{- end }}
+            {{- if not (kindIs "slice" $p.adminSubjects) }}{{ fail "portal.adminSubjects must be a list of OIDC subjects" }}{{ end }}
+            {{- range $sub := $p.adminSubjects }}
+            {{- if or (not (kindIs "string" $sub)) (empty $sub) }}{{ fail "each admin subject must be a non-empty string" }}{{ end }}
+            {{- end }}
             - name: HS_ADMIN_SUBJECTS
               value: {{ $p.adminSubjects | toJson | quote }}
             - name: HS_TOKEN_TTL_DAYS

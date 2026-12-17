@@ -6,6 +6,7 @@ Use the `servers` map to describe named BitBake endpoints. Each entry creates it
 |---|---|---|
 | Standalone | One native endpoint | [single-values.yaml](single-values.yaml) |
 | Shared | One endpoint accepts native and personal tokens | [portal-values.yaml](portal-values.yaml) then [mixed-values.yaml](mixed-values.yaml) |
+| Personal publishing | One managed endpoint with role-based access | [portal-values.yaml](portal-values.yaml) then [personal-values.yaml](personal-values.yaml) |
 | Split | One native writer and one managed reader | [portal-values.yaml](portal-values.yaml) then [split-values.yaml](split-values.yaml) |
 | Read-only replica | Only readers connected to a pre-existing database | [external-values.yaml](external-values.yaml) plus the map below |
 
@@ -22,8 +23,8 @@ For example, use the split configuration with one replica of each service. To sc
 The first explicit map replaces the preset. With no map, existing installations retain the writer and reader pair, configured via writer and reader values. Set `servers: {}` with the portal enabled for a portal-only release. Use `ingress.server: ""` to expose only that portal.
 
 - **mode** is readOnly or readWrite. Read-only pods use the reader database login. Read-write pods use the writer login. The chart runs schema initialization separately for internal databases without a writer.
-- **auth** defaults to native. Managed endpoints accept only portal-issued credentials and require readOnly. Mixed endpoints accept both kinds of credentials. Personal tokens always receive @read. Native accounts retain their own permissions subject to the endpoint mode. Names beginning with dev- are reserved on mixed endpoints.
-- **replicas** defaults to one. Multiple endpoints may use the same mode. Set resources and bootstrapSecret on individual endpoints as needed. Use `servers.shared.bootstrapSecret` for the single-server example. Avoid bootstrapping the same administrator from multiple workloads.
+- **auth** defaults to native. Managed endpoints accept only portal-issued credentials. Mixed endpoints accept both kinds of credentials. Both modes honor [personal write scopes](identity.md#roles-and-token-permissions) on readWrite endpoints. On readOnly endpoints all personal tokens receive only @read. Native accounts retain their own permissions subject to the endpoint mode. Names beginning with dev- are reserved on mixed endpoints.
+- **replicas** defaults to one. Multiple endpoints may use the same mode. Set resources and bootstrapSecret on individual endpoints as needed. Use `servers.shared.bootstrapSecret` for the native single-server example. A managed-only server needs no native administrator. Avoid bootstrapping the same administrator from multiple workloads.
 - **ingress.server** selects the public Service by its map key. Set ingress.serverHost and portal.bitbakeEndpoint consistently. Exposing a mixed endpoint also exposes native login to that network. Use split endpoints when writers must stay private. The ingress never forwards to a service solely because it supports writes.
 - **Database access** is determined by endpoint mode. When any read-only endpoint accepts native logins, its database role needs SELECT on users. For stronger separation, use a separate release with an external database and dedicated roles per trust boundary.
 
@@ -75,7 +76,7 @@ The initial writer init container migrates the database and grants table access.
 
 Start with [external-values.yaml](external-values.yaml) and configure the host, port, database name and login roles. The default is certificate and hostname verification. Set `postgresql.external.caSecret` for a private CA. Supply passwords as separate Secret keys. External mode creates no PostgreSQL Service, StatefulSet, database accounts or PVC.
 
-Use a dedicated empty database or a restored copy. Give the writer ownership of the BitBake tables and permission to create objects in the public schema. Provision the reader and portal logins with no inherited writer privileges. Set the reader's default_transaction_read_only to on. Before starting traffic, initialize the schema using the writer connection in `HASHSERVER_DB`, then apply [grants.sql](grants.sql) with the object owner. The file uses the default role names. Substitute your actual database roles if you changed them. For native and mixed readers also grant SELECT on users. The managed reader does not require access to that table.
+Use a dedicated empty database or a restored copy. Give the writer ownership of the BitBake tables and permission to create objects in the public schema. Provision the reader and portal logins with no inherited writer privileges. Set the reader's default_transaction_read_only to on. For new installs and upgrades, before starting traffic initialize the schema using the writer connection in `HASHSERVER_DB`, then apply [grants.sql](grants.sql) with the object owner. The file uses the default role names. Substitute your actual database roles if you changed them. For native and mixed readers also grant SELECT on users. The managed reader does not require access to that table.
 
 ```sh
 target/release/hashserv-rs --migrate-only
@@ -86,6 +87,18 @@ helm upgrade --install hs charts/hashserv-rs -n hashserv \
 ```
 
 Use libpq environment settings or a service definition for psql. The Rust process reads HASHSERVER_DB and optional HASHSERVER_DB_USERNAME and HASHSERVER_DB_PASSWORD. External mode can use a separate database cluster or a database managed by another release. Switching modes changes the connection destination. It does not copy existing data.
+
+## Personal publishing example
+
+Customize the SSO values and replace the placeholder in `portal.adminSubjects` with an exact OIDC subject string. The administrator must also pass the configured access check. The example exposes only the managed BitBake endpoint and the portal.
+
+```sh
+helm upgrade --install hs charts/hashserv-rs -n hashserv \
+  --set image.repository="$IMAGE_REPO" \
+  -f deploy/portal-values.yaml -f deploy/personal-values.yaml --wait
+```
+
+To share an endpoint with native accounts, use mixed-values.yaml instead and supply your administrator subjects as a separate override. Managed credentials are valid across servers sharing the database and device key. Limit network access or separate trust domains when a credential must be confined to one service. For existing external databases, rerun migrations and apply the updated grants before starting the new pods. The portal reads counts from hs_hash_stats. Its database role needs no direct access to hash rows.
 
 ## Enable SSO and configure ingress
 

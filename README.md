@@ -2,7 +2,7 @@
 
 [![Compatibility](https://github.com/asappia/hashserv-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/asappia/hashserv-rs/actions/workflows/ci.yml)
 
-Rust hash equivalence server for BitBake. Version 1.0.0 targets the [26 RPCs](compat/Protocol_matrix.csv) of OEHASHEQUIV 1.1 in BitBake 2.20.0. Run one server or a set of independently scaled endpoints. Use native accounts alone or add an SSO portal that issues a separate read-only credential for each device.
+Rust hash equivalence server for BitBake. Version 1.0.0 targets the [26 RPCs](compat/Protocol_matrix.csv) of OEHASHEQUIV 1.1 in BitBake 2.20.0. Run one server or a set of independently scaled endpoints. Use native accounts alone or add an SSO portal that issues a scoped credential for each device.
 
 ```mermaid
 flowchart TD
@@ -15,7 +15,11 @@ flowchart TD
   H -->|Role permissions| D
 ```
 
-Choose the topology that fits the deployment. The Helm chart includes examples for [one native endpoint](deploy/single-values.yaml), [one shared endpoint with SSO](deploy/mixed-values.yaml) and [separate read-write and read-only endpoints](deploy/split-values.yaml). Each name, replica count, access mode and authentication policy is independently configurable. The portal is an optional, separate workload.
+Choose the topology that fits the deployment. The Helm chart includes examples for [one native endpoint](deploy/single-values.yaml), [one shared endpoint with SSO](deploy/mixed-values.yaml), [personal publishing](deploy/personal-values.yaml) and [separate read-write and read-only endpoints](deploy/split-values.yaml). Each name, replica count, access mode and authentication policy is independently configurable. The portal is an optional, separate workload.
+
+## Personal access
+
+Readers can create read-only tokens. A portal administrator can grant the **Publisher** role to an SSO account. A publisher can then select **Read and write** for a new token. Reports persist only on a read-write endpoint. Removing the role revokes that account's write tokens. The signed-in dashboard also shows the number of task mappings, distinct unihashes, output records and methods. See [roles and token permissions](deploy/identity.md#roles-and-token-permissions).
 
 ## Quick start on Linux
 
@@ -36,8 +40,9 @@ Use only a private test machine for this anonymous example. In another terminal 
 | Writer | `--bind ws://:8686` | Store task/output mappings, resolve equivalence, authorize native accounts and perform GC |
 | Reader | `--read-only` | Open a SQL read-only connection. Resolve reports without persisting them |
 | Personal reader | `--read-only --managed-only` | Accept only portal-issued credentials. Check the device on every operation and close idle revoked sessions |
-| Shared endpoint | `--mixed-auth` | Accept native and personal accounts. Personal accounts retain @read even on a read-write server |
-| Portal | `--portal-bind 127.0.0.1:8080` | Serve the UI and API, validate broker login and reconcile directory access |
+| Personal endpoint | `--managed-only` | Accept personal credentials. Only a Publisher's write token can store reports |
+| Shared endpoint | `--mixed-auth` | Accept native and personal accounts. Check account permissions, token scope and endpoint mode |
+| Portal | `--portal-bind 127.0.0.1:8080` | Serve the UI and API, validate SSO, manage roles, display aggregate counts and check continued access |
 | Schema initialization | `--migrate-only` | Apply migrations without starting listeners. Use `--no-migrate` on application pods |
 
 Use `--help` for supported flags. The upstream-compatible environment includes `HASHSERVER_BIND`, `HASHSERVER_DB`, `HASHSERVER_READ_ONLY`, `HASHSERVER_ANON_PERMS`, `HASHSERVER_UPSTREAM`, `HASHSERVER_ADMIN_USER` and `HASHSERVER_ADMIN_PASSWORD`. Keep bootstrap secrets out of arguments and logs. Remove them after provisioning. Use unique random native passwords.

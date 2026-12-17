@@ -22,7 +22,7 @@ flowchart TD
   W -->|Report| H
 ```
 
-In this split example, the developer copies a generated password into a private `~/.netrc` entry. A separate service accepts CI traffic. On a shared endpoint, native account permissions and the personal read-only policy distinguish the two kinds of user. [1–4]
+In this split example, the developer copies a generated password into a private `~/.netrc` entry. A separate service accepts CI traffic. On a shared endpoint, personal tokens can publish only if both the account role and token scope authorize writing on that endpoint. [1–4]
 
 ### Decisions for the first release
 
@@ -50,7 +50,7 @@ Check the configured issuer and audience. Bind the user to a signed stable subje
 
 **3 · Create the credential**
 
-The user names the workstation. The server selects a unique login and fixes its scope to @read. Show the secret once, its exact expiry and two copyable configuration blocks. List active devices and their expiry. Allow rotation, individual revocation and Revoke all.
+The user names the workstation. The server selects a unique login and defaults to @read. A Publisher can request @read and @report on a new token. Show the secret once, its exact expiry and two copyable configuration blocks. List active devices and their expiry. Allow rotation, individual revocation and Revoke all.
 
 ### What the portal supplies
 
@@ -69,7 +69,7 @@ machine wss://hash-ro.example.org/ws
   password <generated-token-shown-once>
 ```
 
-Verify identity using the stock command below. Expect the assigned login and @read. A ping alone does not prove data access. Restart long-lived BitBake processes after replacing a cached credential.
+Verify identity using the stock command below. For this read-only example expect the assigned login and @read. A ping alone does not prove data access. Restart long-lived BitBake processes after replacing a cached credential.
 
 ```
 bitbake-hashclient --address wss://hash-ro.example.org/ws get-user
@@ -156,8 +156,10 @@ Keep the reference hash tables and add an isolated identity schema. Use a SQLite
 | outhashes_v2 | Unique (method, taskhash, outhash). Index (method, outhash). Preserve created, owner, PN, PV, PR, task and outhash_siginfo. Multiple tasks can share an output. |
 | config and users | Preserve current GC mark and legacy username, verifier and permissions. Import only approved identities. Preserve native verifier encoding for migration. |
 | hs_grants | Bind the signed subject to the issuer and client. Track authorization status, epoch and freshness. |
-| identity.credentials | Unique username per device or service. Store principal, digest, key version, scope, audience, expiry, issue time, last use and revoked_at. Enforce disjoint managed and legacy names. |
-| identity.events | Durable event ID, actor, principal, credential ID, reason, generation and time. Separate application audit from fast lookup metrics. Never record secret values. |
+| hs_devices | Unique username per device, subject, verifier, label, expiry and revocation. |
+| hs_publishers and hs_write_tokens | Record publishing authority and explicit token scope independently. Verify both before storing personal reports. |
+| hs_hash_stats | Expose aggregate counts to the portal through a database view. |
+| hs_audit | Durable event ID, actor, action, target and time. Separate application audit from fast lookup metrics. Never record secret values. |
 
 ### Write algorithm and concurrency
 
@@ -182,7 +184,7 @@ Use a single binary and shared storage code. Choose one or more server instances
 | hashservd | Tokio connection tasks, TCP and Unix sockets, WebSocket adapter and a per-connection state machine. Tokio cancellation tokens terminate revoked sessions. Use bounded queues and preserve response order. |
 | protocol + core | Serde message types and dynamic extensions for optional metadata. Keep auth, permission checks and hash resolution separate from framing. Support upstream reads, ordered pipelining and backfill. Reject read-only plus upstream at startup. |
 | storage + migrator | SQLx pools for PostgreSQL and SQLite. A dedicated job owns schema changes. Reader pods receive SELECT-only hash access and narrowly scoped credential checks. Writer pods receive only the DML needed for reports. |
-| portal | Axum with server-rendered HTML. Provide sign-in, device list, create, rotate, revoke and revoke-all. Require CSRF-safe POST requests, owner checks and an explicit audit trail. The portal has no write access to hash tables. |
+| portal | Axum with static HTML and a JSON API. Provide sign-in, scoped token management, role assignment and hash statistics. Require CSRF-safe POST requests, owner checks and an explicit audit trail. The portal has no write access to hash tables. |
 | directory worker | Check current entitlement for each active subject. Persist grants and recheck durable state after disconnects. [15] |
 | operator job | A separate internal administrative profile handles GC and native account operations. Use narrowly scoped operator identities, break-glass approval and audit for impersonation. Never grant these rights to build jobs. |
 

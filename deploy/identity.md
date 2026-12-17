@@ -31,18 +31,38 @@ A confirmed denial revokes all devices, increments the subject epoch and invalid
 
 **Upgrade note.** Configure the generic issuer and access service, provision access-token and reissue any portal credentials created under the previous provider-specific subject format. Previous grants cannot be safely associated by email. Revoke old grants before cutover. Native accounts are unchanged.
 
-## User flow and API
+## Roles and token permissions
 
-Sign in, enter a device label and create a credential. The server fixes the role to @read and generates a unique username and a random 48-byte password. It stores only a keyed HMAC-SHA-256 verifier bound to that username. There are at most ten live devices per principal. The default lifetime is **90 days**. Select **Rotate token** next to a device to invalidate its previous token immediately. Rotation keeps the username, generates a new password and restarts the full lifetime. Replace that device’s entry in ~/.netrc.
-
-Set the lifetime in whole days. For example, use the following Helm override for 100 days.
+Configure the initial portal administrators with the exact, case-sensitive `sub` values issued to this OIDC client. Review this list whenever the issuer or client changes. The default is empty. Everyone must pass SSO and the live access check, including administrators.
 
 ```yaml
 portal:
+  adminSubjects:
+    - "operator-17"
   tokenTTLDays: 100
 ```
 
-Each day is 24 hours from issuance. This setting affects only new and rotated tokens. Existing tokens keep their expiration date. Revocation and the directory checks above continue to apply throughout the lifetime. When upgrading, replace the old portal.tokenTTL value in seconds with portal.tokenTTLDays in days.
+| Role | Portal actions | BitBake access |
+|---|---|---|
+| Reader | Create, rotate and revoke personal tokens | `@read` |
+| Publisher | Same, plus **Read and write** on new tokens | `@read` and `@report` with a write token on a read-write endpoint |
+| Portal admin | Assign or remove Publisher in **Manage access**, including on their own account | Independent Reader or Publisher role. No database or native account administration through a personal token |
+
+Users appear in **Manage access** after the first successful login. Verify the immutable subject with the SSO administrator before granting publishing. Only the deployment configuration grants portal administration. For standalone use, set `HS_ADMIN_SUBJECTS` to a JSON array of strings. The portal audits role changes with actor and target.
+
+New tokens default to read only. Promotion leaves existing tokens unchanged. Rotation preserves the token's scope. Removing Publisher revokes all of the user's write tokens, including open connections. A later promotion requires a new write token. Read-only credentials remain valid. A confirmed SSO denial removes the publisher grant and revokes all tokens.
+
+A read-only endpoint caps every personal token at `@read`. A managed or mixed read-write endpoint also checks the publisher grant and token scope inside the write transaction. This permits both report and report-equiv. Personal tokens cannot administer users or perform database maintenance. Use [personal-values.yaml](personal-values.yaml) for a managed read-write endpoint. For installations that separate users and publishers, keep the public endpoint read-only.
+
+## Hash inventory
+
+Every signed-in user can see counts across the connected database. Task mappings count method and taskhash pairs. Unique unihashes count distinct unihash values across all methods. Output records count rows in outhashes_v2. Methods count distinct methods in unihashes_v3. The portal caches the aggregate for 60 seconds per process. Reload the dashboard for a new snapshot. On large databases, measure the cost of the distinct counts during staging. The PostgreSQL portal role reads only the aggregate view for this feature.
+
+## User flow and API
+
+Sign in, enter a device label and create a credential. The server checks the requested scope and generates a unique username and a random 48-byte password. It stores only a keyed HMAC-SHA-256 verifier bound to that username. There are at most ten live devices per principal. The default lifetime is **90 days**. Select **Rotate token** next to a device to invalidate its previous token immediately. Rotation keeps the username and scope, generates a new password and restarts the full lifetime. Replace that device’s entry in ~/.netrc.
+
+Set the lifetime in whole days, as shown in the 100-day example above. Each day is 24 hours from issuance. This setting affects only new and rotated tokens. Existing tokens keep their expiration date. Revocation and the directory checks above continue to apply throughout the lifetime. When upgrading, replace the old portal.tokenTTL value in seconds with portal.tokenTTLDays in days.
 
 Copy the line displayed by the portal into a private `~/.netrc` file. Use the exact same WSS address including port and path in local.conf. Replace a previous entry for that address when rotating. Never commit the password.
 
@@ -65,11 +85,14 @@ Use a signature handler that supports hash equivalence. Check the revision used 
 |---|---|
 | GET /login, GET /callback | One-use login state, nonce, PKCE, signed ID token and current access checks |
 | GET /api/devices | Return this principal's live devices, endpoint, TTL and CSRF token. No password is returned |
-| POST /api/devices | JSON action create with label, rotate or revoke with username, or revoke-all |
+| POST /api/devices | JSON action create with label and optional scope `read` or `write`, rotate or revoke with username, or revoke-all |
+| GET /api/stats | Authenticated aggregate snapshot with a Unix timestamp |
+| GET /api/admin/users | Admin only. Active accounts in pages of 50. Pass next as the after query parameter |
+| POST /api/admin/users | Admin only. Supply the numeric grant id and role `reader` or `publisher` |
 | POST /logout | End the browser session. Existing device credentials remain usable |
 
 Send the session cookie and the X-CSRF-Token header on mutations. Credentials are returned only on creation or rotation. The UI hides the returned password after three minutes or on dismissal. Clear the clipboard after saving it. Portal session and state cookies require secure HTTPS. Keep the ingress private until testing real SSO, the live access policy and revocation with a disposable account.
 
 ## Runtime settings
 
-The Helm [values file](../charts/hashserv-rs/values.yaml) and [example](portal-values.yaml) supply HS_PORTAL_URL, HS_BITBAKE_ENDPOINT, HS_OIDC_ISSUER, HS_OIDC_CLIENT, HS_OIDC_SECRET, HS_ACCESS_MODE, HS_ACCESS_URL, HS_ACCESS_TOKEN, HS_DIRECTORY_CLAIM, HS_READER_GROUP, HS_DEVICE_KEY, HS_TOKEN_TTL_DAYS, HS_MAX_STALENESS and HS_SYNC_PERIOD. The last two settings use seconds. For standalone deployments, HS_TOKEN_TTL_DAYS takes precedence over the legacy HS_TOKEN_TTL in seconds. Only debug builds accept explicitly enabled loopback HTTP identity fixtures.
+The Helm [values file](../charts/hashserv-rs/values.yaml) and [example](portal-values.yaml) supply HS_PORTAL_URL, HS_BITBAKE_ENDPOINT, HS_OIDC_ISSUER, HS_OIDC_CLIENT, HS_OIDC_SECRET, HS_ACCESS_MODE, HS_ACCESS_URL, HS_ACCESS_TOKEN, HS_DIRECTORY_CLAIM, HS_READER_GROUP, HS_ADMIN_SUBJECTS, HS_DEVICE_KEY, HS_TOKEN_TTL_DAYS, HS_MAX_STALENESS and HS_SYNC_PERIOD. The last two settings use seconds. For standalone deployments, HS_TOKEN_TTL_DAYS takes precedence over the legacy HS_TOKEN_TTL in seconds. Only debug builds accept explicitly enabled loopback HTTP identity fixtures.
