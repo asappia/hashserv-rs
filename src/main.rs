@@ -121,9 +121,9 @@ struct Options {
     trusted_proxy_ips: String,
     #[arg(long, env = "HS_PROXY_HEADER", default_value = "x-real-ip")]
     proxy_header: String,
-    #[arg(long, env = "HS_MAX_PENDING_HANDSHAKES", default_value = "64")]
+    #[arg(long, env = "HS_MAX_PENDING_HANDSHAKES", default_value = "256")]
     max_pending_handshakes: usize,
-    #[arg(long, env = "HS_MAX_PENDING_HANDSHAKES_PER_IP", default_value = "16")]
+    #[arg(long, env = "HS_MAX_PENDING_HANDSHAKES_PER_IP", default_value = "128")]
     max_pending_handshakes_per_ip: usize,
     #[arg(long, env = "HS_MAX_PENDING_PROXY_HANDSHAKES", default_value = "32")]
     max_pending_proxy_handshakes: usize,

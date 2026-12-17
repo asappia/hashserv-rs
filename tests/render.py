@@ -22,8 +22,8 @@ assert "writer" not in str(ingress)
 reader = next(d for d in portal if d["kind"]=="Deployment" and d["metadata"]["name"].endswith("-reader"))
 assert "--managed-only" in reader["spec"]["template"]["spec"]["containers"][0]["args"]
 rpc = {e["name"]: e for e in reader["spec"]["template"]["spec"]["containers"][0]["env"]}
-assert rpc["HS_MAX_PENDING_HANDSHAKES"]["value"] == "64"
-assert rpc["HS_MAX_PENDING_HANDSHAKES_PER_IP"]["value"] == "16"
+assert rpc["HS_MAX_PENDING_HANDSHAKES"]["value"] == "256"
+assert rpc["HS_MAX_PENDING_HANDSHAKES_PER_IP"]["value"] == "128"
 assert rpc["HS_MAX_PENDING_PROXY_HANDSHAKES"]["value"] == "32"
 assert rpc["HS_HANDSHAKE_TIMEOUT_SECONDS"]["value"] == "10"
 assert "HS_PORTAL_MAX_CONNECTIONS" not in rpc

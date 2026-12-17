@@ -47,8 +47,9 @@ limits:
   tokenChangesPerMinute: 30
   deviceRows: 128
   auditRows: 4096
-  maxPendingHandshakes: 64
-  maxPendingHandshakesPerIp: 16
+  # A single BitBake build host can open 100 anonymous WS clients together.
+  maxPendingHandshakes: 256
+  maxPendingHandshakesPerIp: 128
   maxPendingProxyHandshakes: 32
   handshakeTimeoutSeconds: 10
   pendingPerIp: 16
