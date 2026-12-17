@@ -118,6 +118,26 @@ struct App {
     slots: Arc<Semaphore>,
     queue: tokio::sync::mpsc::Sender<rpc::Work>,
 }
+impl App {
+    fn new(db: db::Db, opt: Options, anon: Vec<String>, key: Vec<u8>) -> Arc<Self> {
+        let slots = Arc::new(Semaphore::new(opt.max_connections));
+        let (queue, rx) = tokio::sync::mpsc::channel(8192);
+        let app = Arc::new(App {
+            db,
+            opt,
+            anon,
+            key,
+            slots,
+            queue,
+            stats: Mutex::default(),
+            requests: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+        });
+        tokio::spawn(rpc::backfill(Arc::downgrade(&app), rx));
+        app
+    }
+}
+
 fn field<'a>(d: &'a Value, k: &str) -> Result<&'a str> {
     d[k].as_str()
         .with_context(|| format!("missing string field {k}"))
@@ -158,17 +178,20 @@ fn tls(opt: &Options) -> Result<TlsAcceptor> {
 }
 async fn metrics(app: Arc<App>, bind: &str) -> Result<()> {
     let listener = TcpListener::bind(bind).await?;
-    let db = app.db.clone();
-    let routes=Router::new().route("/live",get(||async{"ok"}))
-        .route("/ready",get(move||async move{
-            if sqlx::query("SELECT 1 FROM unihashes_v3 LIMIT 1").execute(&db.pool).await.is_ok(){StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE}
-        })).route("/metrics",get(move||async move{
-            format!("hashserv_requests_total {}\nhashserv_errors_total {}\nhashserv_connections {}\nhashserv_backfill_pending {}\n",app.requests.load(Ordering::Relaxed),app.errors.load(Ordering::Relaxed),app.opt.max_connections-app.slots.available_permits(),app.queue.max_capacity()-app.queue.capacity())
-        }));
+    let routes = metrics_routes(app);
     tokio::spawn(async move {
         let _ = axum::serve(listener, routes).await;
     });
     Ok(())
+}
+fn metrics_routes(app: Arc<App>) -> Router {
+    let db = app.db.clone();
+    Router::new().route("/live",get(||async{"ok"}))
+        .route("/ready",get(move||async move{
+            if sqlx::query("SELECT 1 FROM unihashes_v3 LIMIT 1").execute(&db.pool).await.is_ok(){StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE}
+        })).route("/metrics",get(move||async move{
+            format!("hashserv_requests_total {}\nhashserv_errors_total {}\nhashserv_connections {}\nhashserv_backfill_pending {}\n",app.requests.load(Ordering::Relaxed),app.errors.load(Ordering::Relaxed),app.opt.max_connections-app.slots.available_permits(),app.queue.max_capacity()-app.queue.capacity())
+        }))
 }
 fn spawn<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>(
     app: Arc<App>,
@@ -283,7 +306,10 @@ async fn main() -> Result<()> {
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("TLS provider already installed"))?;
-    let opt = Options::parse();
+    run(Options::parse()).await
+}
+
+async fn run(opt: Options) -> Result<()> {
     let anon = auth::parse_perms(
         opt.anon_perms
             .split(',')
@@ -339,20 +365,7 @@ async fn main() -> Result<()> {
         );
         return portal::serve(db, addr, opt.max_staleness).await;
     }
-    let slots = Arc::new(Semaphore::new(opt.max_connections));
-    let (queue, rx) = tokio::sync::mpsc::channel(8192);
-    let app = Arc::new(App {
-        db,
-        opt,
-        anon,
-        key,
-        slots,
-        queue,
-        stats: Mutex::default(),
-        requests: AtomicU64::new(0),
-        errors: AtomicU64::new(0),
-    });
-    tokio::spawn(rpc::backfill(Arc::downgrade(&app), rx));
+    let app = App::new(db, opt, anon, key);
     if let (Some(n), Some(p)) = (&app.opt.admin_user, &app.opt.admin_password) {
         auth::bootstrap(&app, n, p).await?;
     }

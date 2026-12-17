@@ -845,6 +845,7 @@ dependencies = [
  "jsonwebtoken",
  "rand 0.8.8",
  "reqwest",
+ "rsa",
  "rustls-pemfile",
  "serde",
  "serde_json",
@@ -856,6 +857,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
+ "tower",
  "url",
  "uuid",
 ]

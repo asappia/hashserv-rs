@@ -40,3 +40,184 @@ fn incompatible_server_options_are_rejected() {
     let opt = Options::try_parse_from(["server", "--managed-only", "--read-only"]).unwrap();
     assert!(opt.read_only && opt.managed_only);
 }
+
+pub(crate) async fn app(args: &[&str]) -> Result<Arc<App>> {
+    let opt = Options::try_parse_from(["hashserv-rs"].into_iter().chain(args.iter().copied()))?;
+    let db = db::Db::open(":memory:", false, true).await?;
+    Ok(App::new(db, opt, vec![], vec![42; 32]))
+}
+
+#[tokio::test]
+async fn invalid_access_modes_fail_before_opening_storage() {
+    for (flags, expected) in [
+        ("--anon-perms @all", "anonymous user management"),
+        ("--read-only --migrate-only", "reader cannot"),
+        ("--read-only --upstream host:42", "reader cannot"),
+        ("--managed-only --anon-perms @read", "managed access"),
+        ("--mixed-auth --anon-perms @report", "mixed authentication"),
+    ] {
+        let args = ["server", "--database", ":memory:"];
+        let opt = Options::parse_from(args.into_iter().chain(flags.split_whitespace()));
+        let err = run(opt).await.unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn migration_only_returns_without_starting_a_listener() -> Result<()> {
+    let options = Options::try_parse_from([
+        "server",
+        "--database",
+        ":memory:",
+        "--migrate-only",
+        "--admin-user",
+        "operator",
+        "--admin-password",
+        "fixture",
+    ])?;
+    timeout(Duration::from_secs(5), run(options)).await??;
+    Ok(())
+}
+
+pub(crate) async fn operator(app: &App) -> Result<auth::User> {
+    auth::bootstrap(app, "operator", "test-only").await?;
+    let mut op = auth::User::default();
+    let login = json!({"username":"operator","token":"test-only"});
+    op.authenticate(app, &login).await?;
+    Ok(op)
+}
+
+#[tokio::test]
+async fn connection_limit_releases_the_slot_after_a_protocol_error() -> Result<()> {
+    let server = app(&["--max-connections", "1", "--log", "debug"]).await?;
+    let (io, peer) = tokio::io::duplex(4096);
+    spawn(server.clone(), io, false, None);
+    let mut client = Wire::accept(peer, false).await?;
+    let exchange = async {
+        assert_eq!(server.slots.available_permits(), 0);
+        let (other, socket) = tokio::io::duplex(128);
+        spawn(server.clone(), other, false, None);
+        assert!(Wire::accept(socket, false).await?.recv().await.is_err());
+        client.send("OEHASHEQUIV 1.1").await?;
+        client.send("").await?;
+        client.write(&json!({"ping":null})).await?;
+        assert_eq!(client.read().await?, json!({"alive":true}));
+        client.write(&json!({"unknown":null})).await?;
+        assert!(client.recv().await.is_err());
+        let _permit = server.slots.acquire().await?;
+        assert_eq!(server.requests.load(Ordering::Relaxed), 1);
+        Ok::<(), anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(5), exchange).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn readiness_depends_on_storage_but_liveness_does_not() -> Result<()> {
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let server = app(&[]).await?;
+    let router = metrics_routes(server.clone());
+    let get = |path: &str| {
+        router
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+    };
+    assert_eq!(get("/ready").await?.status(), StatusCode::OK);
+    let _slot = server.slots.acquire().await?;
+    server.requests.store(25, Ordering::Relaxed);
+    server.errors.store(2, Ordering::Relaxed);
+    let r = get("/metrics").await?;
+    let body = to_bytes(r.into_body(), 4096).await?;
+    let text = std::str::from_utf8(&body)?;
+    for line in [
+        "hashserv_requests_total 25",
+        "hashserv_errors_total 2",
+        "hashserv_connections 1",
+        "hashserv_backfill_pending 0",
+    ] {
+        assert!(text.lines().any(|s| s == line));
+    }
+    server.db.pool.close().await;
+    assert_eq!(
+        get("/ready").await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(get("/live").await?.status(), StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn incompatible_tls_and_listener_settings_never_start_serving() -> Result<()> {
+    for (addr, args, expected) in [
+        ("wss://127.0.0.1:0", vec![], "missing certificate"),
+        (
+            "ws://127.0.0.1:0",
+            vec!["--tls-cert", "/dev/null"],
+            "TLS needs wss://",
+        ),
+        (
+            "wss://127.0.0.1:0",
+            vec!["--tls-cert", "/dev/null", "--tls-key", "/dev/null"],
+            "invalid TLS key",
+        ),
+    ] {
+        let base = [
+            "server",
+            "--database",
+            ":memory:",
+            "--bind",
+            addr,
+            "--metrics-bind",
+            "127.0.0.1:0",
+        ];
+        let opt = Options::try_parse_from(base.into_iter().chain(args))?;
+        let err = timeout(Duration::from_secs(5), run(opt))
+            .await?
+            .unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unix_listener_sets_group_permissions_and_serves_bitbake_requests() -> Result<()> {
+    let path = std::env::temp_dir().join(format!("hashserv-{}.sock", uuid::Uuid::new_v4()));
+    let addr = format!("unix://{}", path.display());
+    let server = app(&["--bind", &addr]).await?;
+    let client = Options::try_parse_from(["client", "--upstream", &addr])?;
+    let exchange = async {
+        let permissions = std::fs::metadata(&path)?.permissions();
+        assert_eq!(permissions.mode() & 0o777, 0o660);
+        let mut wire = Wire::connect(&client).await?;
+        wire.write(&json!({"ping":null})).await?;
+        assert_eq!(wire.read().await?, json!({"alive":true}));
+        Ok::<(), anyhow::Error>(())
+    };
+    // Binding happens on the first poll, before the listener waits for a client.
+    let result = tokio::select! {
+        biased;
+        exit = listen(server) => return exit,
+        result = timeout(Duration::from_secs(5), exchange) => result,
+    };
+    std::fs::remove_file(path)?;
+    result?
+}
+
+#[tokio::test]
+async fn portal_cannot_run_inside_a_migration_process() -> Result<()> {
+    let options = Options::try_parse_from([
+        "server",
+        "--database",
+        ":memory:",
+        "--portal-bind",
+        "127.0.0.1:0",
+        "--migrate-only",
+    ])?;
+    let err = run(options).await.unwrap_err();
+    assert_eq!(err.to_string(), "portal needs a separate process");
+    Ok(())
+}

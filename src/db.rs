@@ -42,7 +42,12 @@ impl Db {
                 !filename.contains('?') && !filename.contains('#'),
                 "use a plain SQLite path"
             );
-            format!("sqlite://{filename}?mode={}", if ro { "ro" } else { "rwc" })
+            if filename == ":memory:" {
+                ensure!(!ro, "an in-memory database cannot be opened read-only");
+                "sqlite::memory:".into()
+            } else {
+                format!("sqlite://{filename}?mode={}", if ro { "ro" } else { "rwc" })
+            }
         };
         if pg {
             let mut parsed = url::Url::parse(&url)?;
@@ -58,7 +63,12 @@ impl Db {
             }
             url = parsed.to_string();
         }
-        let pool = AnyPoolOptions::new()
+        let mut options = AnyPoolOptions::new();
+        if url == "sqlite::memory:" {
+            // Recycling the only connection would discard the entire database.
+            options = options.idle_timeout(None).max_lifetime(None);
+        }
+        let pool = options
             .max_connections(if pg { 12 } else { 1 })
             .acquire_timeout(Duration::from_secs(4))
             .after_connect(move |conn, _| {
@@ -403,3 +413,6 @@ impl Db {
         Ok(json!({"count":count}))
     }
 }
+
+#[cfg(test)]
+mod tests;

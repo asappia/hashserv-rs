@@ -29,3 +29,148 @@ fn permissions_are_normalized_without_granting_admin_access() {
     assert!(parse_perms(vec!["@read".into(), "@root".into()]).is_err());
     assert_eq!(expanded(&["@all".into()]), json!(ALL));
 }
+
+#[tokio::test]
+async fn native_rotation_keeps_the_issuing_session_and_invalidates_other_logins() -> Result<()> {
+    let app = crate::tests::app(&[]).await?;
+    let mut admin = crate::tests::operator(&app).await?;
+    let request = json!({"username":"builder","permissions":["@read","@report"]});
+    let first = admin.admin(&app, "new-user", &request).await?;
+    assert!(admin.admin(&app, "new-user", &request).await.is_err());
+    let mut builder = User::default();
+    builder.authenticate(&app, &first).await?;
+    let older = builder.clone();
+    let next = builder.admin(&app, "refresh-token", &Value::Null).await?;
+    assert_ne!(first["token"], next["token"]);
+    builder.check(&app).await?;
+    assert!(older.check(&app).await.is_err());
+    let mut authenticated = User::default();
+    authenticated.authenticate(&app, &next).await?;
+    assert!(authenticated.can(&app, "@report"));
+    assert!(!authenticated.can(&app, "@user-admin"));
+    let mut denied = User::default();
+    assert!(denied.authenticate(&app, &first).await.is_err());
+    assert!(denied.name.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn changing_permissions_or_deleting_accounts_ends_existing_access() -> Result<()> {
+    let app = crate::tests::app(&[]).await?;
+    let mut admin = crate::tests::operator(&app).await?;
+    let request = json!({"username":"alice","permissions":["@read"]});
+    let account = admin.admin(&app, "new-user", &request).await?;
+    let mut alice = User::default();
+    alice.authenticate(&app, &account).await?;
+    let info = alice.admin(&app, "get-user", &Value::Null).await?;
+    assert_eq!(info["permissions"], json!(["@read"]));
+    let roster = admin.admin(&app, "get-all-users", &Value::Null).await?;
+    assert_eq!(roster["users"][0], info);
+    assert_eq!(roster["users"][1]["permissions"], json!(ALL));
+    assert!(!roster
+        .to_string()
+        .contains(account["token"].as_str().unwrap()));
+    let grant = json!({"username":"alice","permissions":["@report","@read"]});
+    assert!(alice.admin(&app, "set-user-perms", &grant).await.is_err());
+    assert!(alice
+        .admin(&app, "get-all-users", &Value::Null)
+        .await
+        .is_err());
+    admin.admin(&app, "set-user-perms", &grant).await?;
+    assert!(alice.check(&app).await.is_err());
+    alice.authenticate(&app, &account).await?;
+    alice.require(&app, "@report")?;
+    let mut impersonator = admin.clone();
+    impersonator.admin(&app, "become-user", &request).await?;
+    assert_eq!(impersonator.name.as_deref(), Some("alice"));
+    assert!(impersonator.require(&app, "@user-admin").is_err());
+    admin.admin(&app, "delete-user", &request).await?;
+    assert!(alice.check(&app).await.is_err());
+    assert!(impersonator.check(&app).await.is_err());
+    assert!(admin.admin(&app, "get-user", &request).await?.is_null());
+    assert!(admin.admin(&app, "become-user", &request).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_roles_and_reserved_device_names_are_rejected() -> Result<()> {
+    let app = crate::tests::app(&["--mixed-auth"]).await?;
+    assert!(bootstrap(&app, "", "password").await.is_err());
+    let mut admin = crate::tests::operator(&app).await?;
+    for request in [
+        json!({"username":"dev-reserved","permissions":["@all"]}),
+        json!({"username":"user","permissions":"@read"}),
+        json!({"username":"user","permissions":["unknown"]}),
+    ] {
+        assert!(admin.admin(&app, "new-user", &request).await.is_err());
+    }
+    let missing = json!({"username":"missing","permissions":["@read"]});
+    for op in ["set-user-perms", "refresh-token", "delete-user", "unknown"] {
+        assert!(admin.admin(&app, op, &missing).await.is_err());
+    }
+    Ok(())
+}
+
+async fn managed(app: &App) -> Result<User> {
+    let now = Utc::now().timestamp();
+    sqlx::query("INSERT INTO hs_grants(subject,checked) VALUES('alice',$1)")
+        .bind(now)
+        .execute(&app.db.pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO hs_devices(username,subject,label,verifier,expires)
+         VALUES('dev-a','alice','laptop',$1,$2)",
+    )
+    .bind(verifier(&app.key, "dev-a", "test"))
+    .bind(now + 3600)
+    .execute(&app.db.pool)
+    .await?;
+    for sql in [
+        "INSERT INTO hs_publishers(subject) VALUES('alice')",
+        "INSERT INTO hs_write_tokens(username) VALUES('dev-a')",
+    ] {
+        sqlx::query(sql).execute(&app.db.pool).await?;
+    }
+    let login = json!({"username":"dev-a","token":"test"});
+    let mut user = User::default();
+    user.authenticate(app, &login).await?;
+    Ok(user)
+}
+
+#[tokio::test]
+async fn personal_tokens_are_capped_and_cannot_use_native_account_management() -> Result<()> {
+    let app = crate::tests::app(&["--managed-only", "--read-only"]).await?;
+    let mut user = managed(&app).await?;
+    let info = user.admin(&app, "get-user", &Value::Null).await?;
+    assert_eq!(info["permissions"], json!(["@read"]));
+    for op in ["refresh-token", "delete-user", "get-all-users"] {
+        assert!(user.admin(&app, op, &Value::Null).await.is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn writes_recheck_grants_and_credentials_inside_the_transaction() -> Result<()> {
+    let record = json!({"method":"m","taskhash":"t","outhash":"o","unihash":"a".repeat(64)});
+    for change in [
+        "DELETE FROM hs_publishers",
+        "DELETE FROM hs_write_tokens",
+        "UPDATE hs_devices SET verifier='replaced'",
+        "UPDATE hs_devices SET expires=0",
+        "UPDATE hs_devices SET revoked=1",
+        "UPDATE hs_grants SET checked=0",
+        "UPDATE hs_grants SET active=0",
+    ] {
+        let app = crate::tests::app(&["--mixed-auth"]).await?;
+        let user = managed(&app).await?;
+        user.check(&app).await?;
+        user.require(&app, "@report")?;
+        sqlx::query(change).execute(&app.db.pool).await?;
+        assert!(user.check(&app).await.is_err(), "{change}");
+        let write = app.db.record(&record, Some((&user, 180)), None, false);
+        assert!(write.await.is_err(), "{change}");
+        assert!(app.db.get("m", "t").await?.is_none());
+        assert!(app.db.full("m", "o", true, false).await?.is_null());
+    }
+    Ok(())
+}

@@ -4,7 +4,7 @@ The workflow in [.github/workflows/ci.yml](../.github/workflows/ci.yml) is the e
 
 | Test | What it checks |
 |---|---|
-| cargo test --locked --workspace --all-targets --all-features | Unit tests for the model, credentials, login, device requests, CLI validation, RPC statistics and wire protocol, plus integration tests in equivalence.rs |
+| cargo test --locked --workspace --all-targets --all-features | Rust module tests for storage, credentials, login, the portal API, CLI validation, RPC, upstream caching and the wire protocol, plus integration tests in equivalence.rs |
 | [unit-coverage.sh](unit-coverage.sh) | Line, function and region coverage of production Rust source when only library and binary unit tests run |
 | [upstream.py](upstream.py) | 155 upstream test instances across TCP, Unix, long socket paths, WS and bitbake-hashclient. Covers the 400-request latency proxy, upstream restart and loss, stream ordering, auth and GC |
 | [build.py](build.py) | Three BitBake runqueue cases with the original TestEquivHash signature handler, local sample recipes, forced rebuilds and setscene. Requires actual rows in the Rust database |
@@ -33,4 +33,6 @@ bash tests/unit-coverage.sh
 
 The coverage script requires Bash and jq. It instruments workspace crates, runs only the library and binary unit-test harnesses and merges their LLVM profiles. The denominator includes production code in src, including modules that receive no hits. Keep unit tests in separate tests.rs files so their own assertions stay out of the counts.
 
-The CI job summary shows per-file totals. Download the unit-coverage artifact or open target/unit-coverage/html/index.html locally for the line-by-line report. The artifact also contains report.txt and summary.json. These figures exclude the five integration tests in tests/equivalence.rs, the Python suites, upstream BitBake and the browser and cluster tests. Stable line and region counts do not measure branch coverage.
+The Rust module tests use an isolated in-memory SQLite database per fixture. They exercise the real migrations, transactions, token and role checks, and HTTP handlers. Local test servers stand in for the identity provider, policy service, SCIM directory and BitBake upstream. The login tests generate an ephemeral RSA key per test process. No external account, credentials or running database is required.
+
+CI uploads the report before checking the 80% minimum for total Rust line coverage. The CI job summary shows per-file totals. Download the unit-coverage artifact or open target/unit-coverage/html/index.html locally for the line-by-line report. The artifact also contains report.txt and summary.json. These figures exclude the five integration tests in tests/equivalence.rs, the Python suites, upstream BitBake and the browser and cluster tests. Stable line and region counts do not measure branch coverage.

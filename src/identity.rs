@@ -53,9 +53,16 @@ fn endpoint(value: &str, fixture: bool) -> Result<Url> {
 
 impl Identity {
     pub async fn new() -> Result<Self> {
+        let fixture = cfg!(debug_assertions) && std::env::var("HS_TEST_AUTHORITY").is_ok();
+        Self::from_settings(setting, fixture).await
+    }
+
+    async fn from_settings(
+        setting: impl Fn(&str) -> Result<String>,
+        fixture: bool,
+    ) -> Result<Self> {
         let issuer = setting("HS_OIDC_ISSUER")?;
         let base = setting("HS_PORTAL_URL")?;
-        let fixture = cfg!(debug_assertions) && std::env::var("HS_TEST_AUTHORITY").is_ok();
         for addr in [&issuer, &base] {
             ensure!(endpoint(addr, fixture)?.query().is_none(), "invalid URL");
         }
@@ -245,4 +252,4 @@ impl Identity {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

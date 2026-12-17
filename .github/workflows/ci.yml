@@ -45,6 +45,13 @@ jobs:
           path: target/unit-coverage/
           if-no-files-found: error
           retention-days: 14
+      - name: Require at least 80% Rust unit line coverage
+        run: |
+          jq -e '.data[0].totals.lines | .count > 0 and (.covered * 100 >= .count * 80)' \
+            target/unit-coverage/summary.json || {
+            echo "::error::Rust unit coverage is below 80% or the coverage summary is invalid"
+            exit 1
+          }
   rust:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
