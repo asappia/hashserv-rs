@@ -49,6 +49,7 @@ nav:
       - Local quick start: quickstart.md
       - Personal tokens: tokens.md
   - Operate a server:
+      - Migrate from Python: migration.md
       - Publishing permissions: roles.md
       - Security and upgrades: security.md
       - Helm and PostgreSQL: deploy/index.md

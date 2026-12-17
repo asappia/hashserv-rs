@@ -1,6 +1,6 @@
 # Test inventory
 
-The workflow in [.github/workflows/ci.yml](../.github/workflows/ci.yml) is the executable test plan. Use only disposable databases. The database tests create users, update grants, delete mappings and run garbage collection. TEST_POSTGRES must name a fresh test database.
+The workflow in [.github/workflows/ci.yml](../.github/workflows/ci.yml) is the executable test plan. Use only disposable databases. The database tests create users, update grants, delete mappings and run garbage collection. TEST_POSTGRES must name a fresh test database. CI also sets TEST_POSTGRES_HANDOVER to a second empty database so BitBake creates the original PostgreSQL schema itself.
 
 | Test | What it checks |
 |---|---|
@@ -9,7 +9,7 @@ The workflow in [.github/workflows/ci.yml](../.github/workflows/ci.yml) is the e
 | [upstream.py](upstream.py) | 160 upstream test instances across TCP, Unix, long socket paths, WS and bitbake-hashclient. Covers the 400-request latency proxy, upstream restart and loss, stream ordering, auth and GC |
 | [build.py](build.py) | Three BitBake runqueue cases with the original TestEquivHash signature handler, local sample recipes, forced rebuilds and setscene. Requires actual rows in the Rust database |
 | [protocol.py](protocol.py) | IPv4, IPv6, optional response headers, invalid greeting, chunk boundaries, Unicode metadata, repeated mode transitions and stats |
-| [integration.py](integration.py) | SQLite schema upgrade and Python/Rust/Python handover. SQLite and PostgreSQL restarts, two-writer races, independent read-only service, rotation and timed 2,048-query batches |
+| [integration.py](integration.py) | SQLite v2 upgrade. Original Python-created SQLite and PostgreSQL schemas, repeated explicit migration, native administrator and reader credentials, metadata comparison and Python/Rust/Python handover. SQLite and PostgreSQL restarts, two-writer races, independent read-only service, rotation and timed 2,048-query batches |
 | [quotas.py](quotas.py) | Two Rust processes and the original client share an allowance in SQLite and PostgreSQL. A concurrent loser leaves no mapping, a duplicate is free, rotation retains usage and a second account can publish |
 | [timing.py](timing.py) | Release build on loopback. Checks native and managed failure messages, lengths, delay and median spread over 16 interleaved rounds of nine synthetic cases on each database |
 | [portal.py](portal.py) | Browser login API with a local RSA signing key and HTTP fixtures for OIDC, SCIM and the policy service. Incorrect nonce, subject, issuer, audience, authorized party, signature, expiration, replay, CSRF and stale directory data. Admin and Publisher permissions, write scope, demotion, aggregate statistics, mixed and isolated endpoints, WSS, 90- and 100-day lifetimes, rotation and persistent revocation |

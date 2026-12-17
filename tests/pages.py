@@ -15,7 +15,7 @@ site = Path("target/site").resolve()
 output = Path("target/guide-preview")
 output.mkdir(exist_ok=True)
 prefix = "/hashserv-rs/"
-pages = ["", "quickstart/", "tokens/", "roles/", "deploy/", "deploy/identity/",
+pages = ["", "migration/", "security/", "quickstart/", "tokens/", "roles/", "deploy/", "deploy/identity/",
          "rust/", "protocol/", "tests/"]
 references = {
     "api/hashserv_rs/": "rpc/index.html",
@@ -65,6 +65,10 @@ def check(browser, base, width):
             check_links(page)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), route
         assert page.evaluate("Array.from(document.images).every(i => i.naturalWidth > 0)"), route
+        if route == "migration/":
+            article = page.locator("article")
+            for term in ("--migrate-only", "--no-migrate", "get-user", "Rollback"):
+                expect(article).to_contain_text(term)
         if route == "tokens/":
             image = page.locator(".device-shot img").evaluate("img => img.currentSrc")
             assert image.endswith("390-devices.png" if width == 390 else "1440-devices.png")

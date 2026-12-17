@@ -16,6 +16,10 @@ Different tasks can produce the same output. **hashserv-rs** records that relati
 
 </div>
 
+## Already running Python Hashserv?
+
+Keep the same BitBake clients and endpoint. The [server migration guide](migration.md) explains how to preserve hashes and native accounts, update the schema once and verify the switch before reopening writes.
+
 ## Choose your starting point
 
 <div class="grid cards" markdown="1">
