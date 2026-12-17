@@ -42,4 +42,5 @@ path = "../../src/main.rs"
 TOML
 build_reference server doc --locked --no-deps --document-private-items \
     --manifest-path target/doc-server/Cargo.toml
+python docs/rustdoc.py
 python tests/pages.py
