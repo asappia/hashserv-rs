@@ -35,5 +35,9 @@ tokio-util = { version="0.7", features=["codec","rt"] }
 url = "2"
 uuid = { version="1", features=["v4"] }
 
+[dev-dependencies]
+rsa = { version = "0.9", default-features = false, features = ["std"] }
+tower = { version = "0.5", features = ["util"] }
+
 [profile.dev]
 debug = 0

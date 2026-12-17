@@ -36,7 +36,8 @@ async fn read_permission_allows_equivalence_lookup_without_publishing() -> Resul
     let server = app(&[]).await?;
     let mut admin = operator(&server).await?;
     let mut reader = User::default();
-    let data = json!({"method":"m","taskhash":"a","unihash":"a".repeat(64),"outhash":"o","owner":"spoof"});
+    let data =
+        json!({"method":"m","taskhash":"a","unihash":"a".repeat(64),"outhash":"o","owner":"spoof"});
     assert!(dispatch(&server, &mut reader, "get", &data).await.is_err());
     let result = dispatch(&server, &mut admin, "report", &data).await?;
     assert_eq!(result, row("m", "a", &"a".repeat(64)));
@@ -125,7 +126,9 @@ async fn invoke_errors_hide_database_details_and_close_the_session() -> Result<(
         }
         let get = json!({"get":{"method":"m","taskhash":"t"}});
         client.write(&get).await?;
-        assert!(timeout(Duration::from_secs(5), run(&server, &mut peer)).await?.is_err());
+        assert!(timeout(Duration::from_secs(5), run(&server, &mut peer))
+            .await?
+            .is_err());
         drop(peer);
         if authenticated {
             assert_eq!(client.read().await?["result"], true);
