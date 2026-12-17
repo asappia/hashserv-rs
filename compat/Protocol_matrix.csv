@@ -1,0 +1,27 @@
+RPC,Registered in Python 2.20 read-only mode,Registered in Python 2.20 writer mode,Required permissions under restricted anonymous policy,Request body,Reply,Conformance cases
+ping,yes,yes,none,{},alive=true,Health only. A successful ping cannot prove access.
+auth,yes,yes,none,"username, token","result, username, permissions",Re-authenticate on reconnect. Deny a revoked login. Compare failure envelope and close.
+get,yes,yes,@read,"method, taskhash, all?",row or null,"Test minimal vs full join, missing output metadata and upstream misses."
+get-outhash,yes,yes,@read,"method, outhash, taskhash, with_unihash?",row or null,"Test oldest match, missing mapping, optional metadata and both lookup modes."
+get-stream,yes,yes,@read,null then raw method and taskhash,ordered unihash or empty message,"JSON ok, pipeline, duplicate keys, END, raw ok, reconnect and replay."
+exists-stream,yes,yes,@read,null then raw unihash,text true or false,"Global existence across methods. Check mixed misses, hits and upstream ordering."
+get-stats,yes,yes,@read,null,requests,"Validate keys, counters and reset semantics. Treat durations as nondeterministic."
+get-db-usage,yes,yes,@db-admin,{},usage,Verify actual backend-dependent data and reader permissions.
+get-db-query-columns,yes,yes,@db-admin,{},columns,Compare supported filter names on each backend.
+report,yes,yes,"@read for resolution, plus @report to persist","method, taskhash, outhash, unihash, metadata?","method, taskhash, unihash","Reader resolves matching output or echoes candidate. No inserts on reader. Check owner, invalid hash and races."
+get-user,yes,yes,authenticated self or @user-admin,username?,"username and permissions, or null","Test self, other, absent user and @all expansion."
+get-all-users,yes,yes,@user-admin,{},users,Check expected visible users. No tokens in output.
+become-user,yes,yes,@user-admin,username,"username, permissions",Check impersonation and reconnect. Audit real and effective identities. Isolate in production.
+report-equiv,no,yes,@read + @report,"method, taskhash, unihash","method, taskhash, unihash",First mapping wins. Validate unihash. Reader does not register command.
+reset-stats,no,yes,@db-admin,null,previous requests,Compare snapshots and post-reset sample accounting.
+backfill-wait,no,yes,@read,null,tasks,Report initial queue size and wait for completion.
+remove,no,yes,@db-admin,where,count,"Exercise supported keys, empty and unknown filters, and effects on both tables in isolation."
+gc-mark,no,yes,@db-admin,"mark, where",count,Set current mark. Check newly inserted rows and changing marks.
+gc-mark-stream,no,yes,@db-admin,null then JSON per item,ordered JSON count per item,"Test batch sum, bad JSON, missing keys, empty and repeated inputs and END."
+gc-sweep,no,yes,@db-admin,mark,count,Reject wrong or absent mark. Delete only unmarked mappings and clear matching mark.
+gc-status,no,yes,@db-admin,{},"keep, remove, mark","Test idle, mid-mark, changed mark and post-sweep states."
+clean-unused,no,yes,@db-admin,max_age_seconds,count,Compare signed age and boundary times with pinned Python behavior. Test orphan and live outputs.
+refresh-token,no,yes,authenticated self or @user-admin,username?,"username, token",New native secret works on reconnect. Old secret fails. Managed rotation only through portal.
+set-user-perms,no,yes,@user-admin,"username, permissions","username, permissions","Validate @none, @all, sort order, unknown permissions and response to missing user."
+new-user,no,yes,@user-admin,"username, permissions","username, permissions, token","Test duplicates, token encoding and preventing managed-name collisions in production."
+delete-user,no,yes,authenticated self or @user-admin,username,username,Test absent user. Compare open and new connections and enforce managed-session eviction separately.

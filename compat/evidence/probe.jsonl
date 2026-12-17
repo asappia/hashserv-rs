@@ -1,0 +1,2 @@
+{"after_deletion_existing_stream": "allowed", "after_deletion_new_connection": "denied", "anonymous_data_denied": true, "netrc_get_user": true, "ordered_batch": true, "owner_from_login": true, "read_only_hit_and_miss": true, "read_only_no_insert": true, "transport": "tcp"}
+{"after_deletion_existing_stream": "allowed", "after_deletion_new_connection": "denied", "anonymous_data_denied": true, "netrc_get_user": true, "ordered_batch": true, "owner_from_login": true, "read_only_hit_and_miss": true, "read_only_no_insert": true, "transport": "ws"}

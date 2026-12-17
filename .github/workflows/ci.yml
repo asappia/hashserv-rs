@@ -1,0 +1,33 @@
+name: Rust and BitBake compatibility
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build and test the Rust model
+        run: |
+          cargo test --all-targets
+          cargo build --example loopback
+      - name: Get pinned upstream client and reference server
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: openembedded/bitbake
+          ref: 7f7ae8cd58993a389adbd130b07ea5de8415d2f9
+          path: upstream
+          persist-credentials: false
+      - name: Run identical scenarios against both servers
+        run: |
+          export PYTHONPATH="$PWD/upstream/lib"
+          python3 tests/client_smoke.py
+          python3 tests/client_smoke.py --binary target/debug/examples/loopback

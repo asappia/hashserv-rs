@@ -1,0 +1,15 @@
+/target/
+/.venv/
+**/__pycache__/
+*.py[cod]
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.pem
+*.key
+.env
+.netrc
+/compat/bb220/
+/compat/bb28/
+/compat/.venv/

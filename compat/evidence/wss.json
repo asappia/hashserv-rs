@@ -1,0 +1,1 @@
+{"scheme": "wss", "path": "/ws", "verified_test_certificate": true, "netrc_host_only_rejected": true, "netrc_exact_get_user": true, "stream_lookup": true}
