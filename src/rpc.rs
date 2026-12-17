@@ -133,7 +133,13 @@ async fn dispatch(app: &App, user: &mut User, op: &str, d: &Value) -> Result<Val
             let (m, t) = (field(d, "method")?, field(d, "taskhash")?);
             let u = if op == "report-equiv" {
                 user.require(app, "@report")?;
-                db.record(&row(m, t, proposed), None, None, false).await?
+                db.record(
+                    &row(m, t, proposed),
+                    Some((user, app.opt.max_staleness)),
+                    None,
+                    false,
+                )
+                .await?
             } else {
                 let o = field(d, "outhash")?;
                 if app.opt.read_only || !user.can(app, "@report") {
@@ -162,8 +168,13 @@ async fn dispatch(app: &App, user: &mut User, op: &str, d: &Value) -> Result<Val
                     if !prior.is_null() {
                         valid(&prior)?;
                     }
-                    db.record(d, user.name.as_deref(), prior["unihash"].as_str(), false)
-                        .await?
+                    db.record(
+                        d,
+                        Some((user, app.opt.max_staleness)),
+                        prior["unihash"].as_str(),
+                        false,
+                    )
+                    .await?
                 }
             };
             Ok(row(m, t, &u))
@@ -281,7 +292,7 @@ async fn stream(app: &App, user: &User, w: &mut Wire, op: &str) -> Result<()> {
     }
 }
 async fn watch(app: &App, user: &User) -> Result<()> {
-    if !app.opt.managed_only || user.name.is_none() {
+    if !user.managed {
         std::future::pending::<()>().await;
     }
     loop {
@@ -313,10 +324,13 @@ pub async fn run(app: &App, w: &mut Wire) -> Result<()> {
             | "get-user"
             | "get-all-users"
             | "become-user" => (),
-            "report-equiv" | "reset-stats" | "backfill-wait" | "remove" | "gc-mark"
-            | "gc-mark-stream" | "gc-sweep" | "gc-status" | "clean-unused" | "refresh-token"
-            | "set-user-perms" | "new-user" | "delete-user"
-                if !app.opt.read_only =>
+            "report-equiv" if !app.opt.read_only && (!user.managed || user.can(app, "@report")) => {
+                ()
+            }
+            "reset-stats" | "backfill-wait" | "remove" | "gc-mark" | "gc-mark-stream"
+            | "gc-sweep" | "gc-status" | "clean-unused" | "refresh-token" | "set-user-perms"
+            | "new-user" | "delete-user"
+                if !app.opt.read_only && !user.managed =>
             {
                 ()
             }

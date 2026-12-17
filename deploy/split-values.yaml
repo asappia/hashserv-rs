@@ -1,0 +1,12 @@
+# Layer on top of portal-values.yaml to isolate read-only developer traffic.
+servers:
+  automation:
+    mode: readWrite
+    auth: native
+    replicas: 1
+  developers:
+    mode: readOnly
+    auth: managed
+    replicas: 1
+ingress:
+  server: developers

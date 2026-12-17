@@ -1,14 +1,33 @@
 {{- $p := .Values.portal -}}
 {{- $pg := .Values.postgresql -}}
 {{- $ca := and (eq $pg.mode "external") $pg.external.caSecret -}}
-{{- $managed := or .Values.reader.managedOnly $p.enabled -}}
+{{- $servers := include "hs.servers" . | fromYaml -}}
+{{- $restrict := true -}}
+{{- $writes := false -}}
+{{- range $id, $config := $servers -}}
+{{- if or (not (regexMatch "^[a-z]([a-z0-9-]*[a-z0-9])?$" $id)) (has $id (list "portal" "postgres")) (gt (len (printf "%s-%s" (include "hs.name" $) $id)) 63) }}
+{{- fail (printf "invalid or reserved endpoint name %s" $id) }}{{ end -}}
+{{- if not (has $config.mode (list "readWrite" "readOnly")) }}{{ fail (printf "specify mode readWrite or readOnly for %s" $id) }}{{ end -}}
+{{- $auth := default "native" $config.auth -}}
+{{- if not (has $auth (list "native" "managed" "mixed")) }}{{ fail "auth must be native, managed or mixed" }}{{ end -}}
+{{- if eq $config.mode "readWrite" -}}
+{{- $writes = true -}}
+{{- if and (eq $auth "managed") $config.bootstrapSecret }}{{ fail "native bootstrap requires native or mixed auth" }}{{ end -}}
+{{- else -}}
+{{- if $config.bootstrapSecret }}{{ fail "bootstrapSecret requires a readWrite endpoint" }}{{ end -}}
+{{- if ne $auth "managed" }}{{- $restrict = false -}}{{ end -}}
+{{- end -}}
+{{- end -}}
+{{- if $p.enabled }}{{- $_ := set $servers "portal" (dict "mode" "portal") }}{{- end -}}
+{{- if not $servers }}{{ fail "enable the portal or configure a server" }}{{ end -}}
 {{- $image := printf "%s:%s" .Values.image.repository .Values.image.tag -}}
-{{- range $role := list "writer" "reader" "portal" }}
-{{- $portal := eq $role "portal" }}
-{{- $reader := eq $role "reader" }}
-{{- $writer := eq $role "writer" }}
-{{- if or (not $portal) $p.enabled }}
-{{- $name := printf "%s-%s" (include "hs.name" $) $role }}
+{{- range $id, $config := $servers }}
+{{- $portal := eq $id "portal" }}
+{{- $reader := eq $config.mode "readOnly" }}
+{{- $writer := eq $config.mode "readWrite" }}
+{{- $role := ternary "portal" (ternary "reader" "writer" $reader) $portal }}
+{{- $auth := default "native" $config.auth }}
+{{- $name := printf "%s-%s" (include "hs.name" $) $id }}
 ---
 apiVersion: v1
 kind: Service
@@ -16,12 +35,12 @@ metadata:
   name: {{ $name }}
   labels:
     {{- include "hs.labels" $ | nindent 4 }}
-    app.kubernetes.io/component: {{ $role }}
+    app.kubernetes.io/component: {{ $id | quote }}
 spec:
   type: ClusterIP
   selector:
     app.kubernetes.io/instance: {{ $.Release.Name }}
-    app.kubernetes.io/component: {{ $role }}
+    app.kubernetes.io/component: {{ $id | quote }}
   ports:
     - name: http
       port: {{ ternary 8080 8686 $portal }}
@@ -38,24 +57,24 @@ metadata:
   name: {{ $name }}
   labels:
     {{- include "hs.labels" $ | nindent 4 }}
-    app.kubernetes.io/component: {{ $role }}
+    app.kubernetes.io/component: {{ $id | quote }}
 spec:
   {{- if $portal }}
   replicas: 1
   strategy:
     type: Recreate
   {{- else }}
-  replicas: {{ (index $.Values $role).replicas }}
+  replicas: {{ dig "replicas" 1 $config }}
   {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/instance: {{ $.Release.Name }}
-      app.kubernetes.io/component: {{ $role }}
+      app.kubernetes.io/component: {{ $id | quote }}
   template:
     metadata:
       labels:
         {{- include "hs.labels" $ | nindent 8 }}
-        app.kubernetes.io/component: {{ $role }}
+        app.kubernetes.io/component: {{ $id | quote }}
     spec:
       automountServiceAccountToken: false
       {{- with $.Values.imagePullSecrets }}
@@ -77,13 +96,13 @@ spec:
             - --migrate-only
             {{- if eq $pg.mode "internal" }}
             - --grant-roles
-            {{- if $managed }}
+            {{- if $restrict }}
             - --restrict-reader
             {{- end }}
             {{- end }}
           env:
             {{- include "hs.database" (dict "root" $ "role" $role) | nindent 12 }}
-            {{- with $.Values.writer.bootstrapSecret }}
+            {{- with $config.bootstrapSecret }}
             - name: HASHSERVER_ADMIN_USER
               valueFrom:
                 secretKeyRef: {name: {{ . }}, key: admin-user}
@@ -103,7 +122,7 @@ spec:
           image: {{ $image | quote }}
           imagePullPolicy: {{ $.Values.image.pullPolicy }}
           securityContext: {{- include "hs.security" $ | nindent 12 }}
-          resources: {{- toYaml $.Values.resources | nindent 12 }}
+          resources: {{- toYaml (default $.Values.resources $config.resources) | nindent 12 }}
           {{- if $ca }}
           volumeMounts:
             - name: db-ca
@@ -120,14 +139,16 @@ spec:
             - --anon-perms=@none
             {{- if $reader }}
             - --read-only
-            {{- if $managed }}
-            - --managed-only
             {{- end }}
+            {{- if eq $auth "managed" }}
+            - --managed-only
+            {{- else if eq $auth "mixed" }}
+            - --mixed-auth
             {{- end }}
             {{- end }}
           env:
             {{- include "hs.database" (dict "root" $ "role" $role) | nindent 12 }}
-            {{- if or $portal (and $reader $managed) }}
+            {{- if or $portal (ne $auth "native") }}
             - name: HS_DEVICE_KEY
               valueFrom:
                 secretKeyRef: {name: {{ $p.existingSecret }}, key: device-key}
@@ -135,12 +156,34 @@ spec:
               value: {{ $.Values.reader.maxStaleness | quote }}
             {{- end }}
             {{- if $portal }}
-            {{- range $env, $key := dict "HS_OIDC_SECRET" "oidc-secret" "HS_GRAPH_SECRET" "graph-secret" }}
+            {{- if hasKey $p "tokenTTL" }}
+            {{- fail "replace portal.tokenTTL in seconds with portal.tokenTTLDays in days" }}
+            {{- end }}
+            {{- if not (regexMatch "^[1-9][0-9]*$" (toString $p.tokenTTLDays)) }}
+            {{- fail "portal.tokenTTLDays must be a positive whole number of days" }}
+            {{- end }}
+            {{- if not (kindIs "slice" $p.adminSubjects) }}{{ fail "portal.adminSubjects must be a list of OIDC subjects" }}{{ end }}
+            {{- range $sub := $p.adminSubjects }}
+            {{- if or (not (kindIs "string" $sub)) (empty $sub) }}{{ fail "each admin subject must be a non-empty string" }}{{ end }}
+            {{- end }}
+            - name: HS_ADMIN_SUBJECTS
+              value: {{ $p.adminSubjects | toJson | quote }}
+            - name: HS_TOKEN_TTL_DAYS
+              value: {{ $p.tokenTTLDays | quote }}
+            {{- range $env, $key := dict "HS_OIDC_SECRET" "oidc-secret" "HS_ACCESS_TOKEN" "access-token" }}
             - name: {{ $env }}
               valueFrom:
                 secretKeyRef: {name: {{ $p.existingSecret }}, key: {{ $key }}}
             {{- end }}
-            {{- range $env, $v := dict "HS_OIDC_ISSUER" $p.issuer "HS_OIDC_CLIENT" $p.clientId "HS_SAML_ALIAS" $p.samlAlias "HS_TENANT_ID" $p.tenantId "HS_GRAPH_CLIENT" $p.graphClientId "HS_READER_GROUP" $p.readerGroupId "HS_ENTERPRISE_APP" $p.enterpriseAppId "HS_SYNC_PERIOD" $p.syncPeriod "HS_TOKEN_TTL" $p.tokenTTL "HS_PORTAL_URL" $p.publicUrl "HS_BITBAKE_ENDPOINT" $p.bitbakeEndpoint }}
+            {{- if eq $p.accessMode "scim" }}
+            - name: HS_READER_GROUP
+              value: {{ required "SCIM requires portal.readerGroupId" $p.readerGroupId | quote }}
+            - name: HS_DIRECTORY_CLAIM
+              value: {{ default "sub" $p.directoryClaim | quote }}
+            {{- else if ne $p.accessMode "policy" }}
+            {{- fail "portal.accessMode must be scim or policy" }}
+            {{- end }}
+            {{- range $env, $v := dict "HS_OIDC_ISSUER" $p.issuer "HS_OIDC_CLIENT" $p.clientId "HS_ACCESS_MODE" $p.accessMode "HS_ACCESS_URL" $p.accessUrl "HS_SYNC_PERIOD" $p.syncPeriod "HS_PORTAL_URL" $p.publicUrl "HS_BITBAKE_ENDPOINT" $p.bitbakeEndpoint }}
             - name: {{ $env }}
               value: {{ required (printf "provide portal setting %s" $env) $v | quote }}
             {{- end }}
@@ -163,4 +206,36 @@ spec:
               path: {{ ternary "/" "/live" $portal }}
             periodSeconds: 10
 {{- end }}
+
+{{- if and (not $writes) (eq $pg.mode "internal") }}
+---
+# No read-write process is allowed to run in this topology. Bootstrap the
+# internal database separately, without attaching writer secrets to readers.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "hs.name" . }}-schema-{{ .Release.Revision }}
+spec:
+  backoffLimit: 8
+  ttlSecondsAfterFinished: 300
+  template:
+    spec:
+      restartPolicy: OnFailure
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      automountServiceAccountToken: false
+      containers:
+        - name: schema
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext: {{- include "hs.security" . | nindent 12 }}
+          args:
+            - --migrate-only
+            - --grant-roles
+            {{- if $restrict }}
+            - --restrict-reader
+            {{- end }}
+          env:
+            {{- include "hs.database" (dict "root" . "role" "writer") | nindent 12 }}
 {{- end }}

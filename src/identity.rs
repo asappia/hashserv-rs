@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Keycloak is the SAML service provider. Rust receives a signed OIDC ID token.
+//! Provider-neutral OIDC login and independent live authorization checks.
 use crate::{auth::random, field};
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -10,7 +10,6 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 use url::Url;
-use uuid::Uuid;
 
 pub fn setting(k: &str) -> Result<String> {
     std::env::var(k)
@@ -30,68 +29,75 @@ pub struct Identity {
     client: String,
     secret: String,
     redirect: String,
-    alias: String,
-    tenant: String,
-    group: String,
-    application: String,
-    graph_id: String,
-    graph_secret: String,
-    graph: String,
-    authority: String,
+    authorization: Url,
+    token: Url,
+    keys: Url,
+    access: Url,
+    access_token: String,
+    group: Option<String>,
+    directory_claim: String,
 }
+
+fn endpoint(value: &str, fixture: bool) -> Result<Url> {
+    let url = Url::parse(value)?;
+    ensure!(
+        (url.scheme() == "https" || (fixture && url.host_str() == Some("127.0.0.1")))
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none(),
+        "invalid SSO endpoint"
+    );
+    Ok(url)
+}
+
 impl Identity {
-    pub fn new() -> Result<Self> {
+    pub async fn new() -> Result<Self> {
         let issuer = setting("HS_OIDC_ISSUER")?;
         let base = setting("HS_PORTAL_URL")?;
-        let mut graph = "https://graph.microsoft.com/v1.0".to_string();
-        let mut authority = "https://login.microsoftonline.com".to_string();
-        let mut fixture = false;
-        if cfg!(debug_assertions) {
-            if let Ok(mock) = setting("HS_TEST_AUTHORITY") {
-                ensure!(
-                    mock.starts_with("http://127.0.0.1:")
-                        && Url::parse(&mock)?.host_str() == Some("127.0.0.1"),
-                    "invalid test authority"
-                );
-                graph = format!("{mock}/v1.0");
-                authority = mock;
-                fixture = true;
-            }
-        }
+        let fixture = cfg!(debug_assertions) && std::env::var("HS_TEST_AUTHORITY").is_ok();
         for addr in [&issuer, &base] {
-            let url = Url::parse(addr)?;
-            ensure!(
-                (url.scheme() == "https" || (fixture && url.host_str() == Some("127.0.0.1")))
-                    && url.host().is_some()
-                    && url.query().is_none()
-                    && url.fragment().is_none()
-                    && !addr.ends_with('/'),
-                "expected HTTPS URL without trailing slash"
-            );
+            ensure!(endpoint(addr, fixture)?.query().is_none(), "invalid URL");
         }
-        let id = |k: &str| -> Result<String> { Ok(Uuid::parse_str(&setting(k)?)?.to_string()) };
+        let http = Client::builder()
+            .timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let root = issuer.trim_end_matches('/');
+        let metadata: Value = http
+            .get(format!("{root}/.well-known/openid-configuration"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        ensure!(
+            metadata["issuer"] == issuer,
+            "SSO discovery issuer mismatch"
+        );
+        let access = endpoint(&setting("HS_ACCESS_URL")?, fixture)?;
+        let group = match setting("HS_ACCESS_MODE")?.as_str() {
+            "scim" => Some(setting("HS_READER_GROUP")?),
+            "policy" => None,
+            _ => anyhow::bail!("HS_ACCESS_MODE must be scim or policy"),
+        };
+        let directory_claim = setting("HS_DIRECTORY_CLAIM").unwrap_or_else(|_| "sub".into());
         Ok(Self {
-            http: Client::builder()
-                .timeout(Duration::from_secs(8))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
+            http,
             issuer,
             client: setting("HS_OIDC_CLIENT")?,
             secret: setting("HS_OIDC_SECRET")?,
-            redirect: format!("{base}/callback"),
-            alias: setting("HS_SAML_ALIAS")?,
-            tenant: id("HS_TENANT_ID")?,
-            group: id("HS_READER_GROUP")?,
-            application: id("HS_ENTERPRISE_APP")?,
-            graph_id: id("HS_GRAPH_CLIENT")?,
-            graph_secret: setting("HS_GRAPH_SECRET")?,
-            graph,
-            authority,
+            redirect: format!("{}/callback", base.trim_end_matches('/')),
+            authorization: endpoint(field(&metadata, "authorization_endpoint")?, fixture)?,
+            token: endpoint(field(&metadata, "token_endpoint")?, fixture)?,
+            keys: endpoint(field(&metadata, "jwks_uri")?, fixture)?,
+            access,
+            access_token: setting("HS_ACCESS_TOKEN")?,
+            group,
+            directory_claim,
         })
     }
-    fn endpoint(&self, name: &str) -> String {
-        format!("{}/protocol/openid-connect/{name}", self.issuer)
-    }
+
     pub fn begin(&self) -> Result<(Challenge, String)> {
         let c = Challenge {
             state: random(),
@@ -100,7 +106,7 @@ impl Identity {
             expires: Utc::now().timestamp() + 300,
         };
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(c.pkce.as_bytes()));
-        let mut url = Url::parse(&self.endpoint("auth"))?;
+        let mut url = self.authorization.clone();
         url.query_pairs_mut().extend_pairs([
             ("response_type", "code"),
             ("client_id", &self.client),
@@ -110,7 +116,6 @@ impl Identity {
             ("nonce", &c.nonce),
             ("code_challenge", &challenge),
             ("code_challenge_method", "S256"),
-            ("kc_idp_hint", &self.alias),
             ("prompt", "login"),
             ("max_age", "0"),
         ]);
@@ -119,7 +124,7 @@ impl Identity {
     pub async fn exchange(&self, c: &Challenge, code: &str) -> Result<String> {
         let data: Value = self
             .http
-            .post(self.endpoint("token"))
+            .post(self.token.clone())
             .basic_auth(&self.client, Some(&self.secret))
             .form(&[
                 ("grant_type", "authorization_code"),
@@ -138,7 +143,7 @@ impl Identity {
         let kid = header.kid.context("missing key id")?;
         let jwks: Value = self
             .http
-            .get(self.endpoint("certs"))
+            .get(self.keys.clone())
             .send()
             .await?
             .error_for_status()?
@@ -161,101 +166,80 @@ impl Identity {
         rules.leeway = 10;
         let v = decode::<Value>(token, &key, &rules)?.claims;
         let now = Utc::now().timestamp();
-        ensure!(
-            v["nonce"] == c.nonce
-                && v["azp"] == self.client
-                && v["idp"] == self.alias
-                && v["tid"] == self.tenant,
-            "invalid identity"
-        );
+        ensure!(v["nonce"] == c.nonce, "invalid nonce");
+        if v.get("azp").is_some() || v["aud"].as_array().is_some_and(|a| a.len() > 1) {
+            ensure!(v["azp"] == self.client, "invalid authorized party");
+        }
         for name in ["iat", "auth_time"] {
             ensure!(
                 (now - 300..=now + 10).contains(&v[name].as_i64().context("missing login time")?),
                 "login too old"
             );
         }
-        let oid = Uuid::parse_str(field(&v, "oid")?)?;
-        Ok(format!("{}:{oid}", self.tenant))
+        let sub = field(&v, "sub")?;
+        let id = field(&v, &self.directory_claim)?;
+        ensure!(!sub.is_empty() && !id.is_empty(), "missing identity");
+        // Never interpret a subject issued by another authority in this directory.
+        Ok(serde_json::to_string(&(
+            &self.issuer,
+            &self.client,
+            sub,
+            id,
+        ))?)
     }
-    pub async fn access_token(&self) -> Result<String> {
-        let url = format!("{}/{}/oauth2/v2.0/token", self.authority, self.tenant);
-        let v: Value = self
+
+    pub fn subject_id(&self, subject: &str) -> Option<String> {
+        let (issuer, client, sub, _) =
+            serde_json::from_str::<(String, String, String, String)>(subject).ok()?;
+        (issuer == self.issuer && client == self.client).then_some(sub)
+    }
+    pub async fn entitled(&self, subject: &str) -> Result<bool> {
+        let Ok((issuer, client, sub, id)) =
+            serde_json::from_str::<(String, String, String, String)>(subject)
+        else {
+            return Ok(false);
+        };
+        if issuer != self.issuer || client != self.client {
+            return Ok(false);
+        }
+        if let Some(group) = &self.group {
+            ensure!(id != "." && id != "..", "invalid directory id");
+            let mut url = self.access.clone();
+            url.path_segments_mut()
+                .map_err(|_| anyhow::anyhow!("invalid directory URL"))?
+                .pop_if_empty()
+                .push("Users")
+                .push(&id);
+            let response = self
+                .http
+                .get(url)
+                .bearer_auth(&self.access_token)
+                .header("Accept", "application/scim+json")
+                .send()
+                .await?;
+            if response.status() == StatusCode::NOT_FOUND {
+                return Ok(false);
+            }
+            ensure!(response.status() == StatusCode::OK, "directory unavailable");
+            let user: Value = response.json().await?;
+            ensure!(user["id"] == id, "directory identity mismatch");
+            return Ok(user["active"] == true
+                && user["groups"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item["value"] == *group)));
+        }
+
+        let response = self
             .http
-            .post(url)
-            .form(&[
-                ("client_id", self.graph_id.as_str()),
-                ("client_secret", &self.graph_secret),
-                ("scope", "https://graph.microsoft.com/.default"),
-                ("grant_type", "client_credentials"),
-            ])
+            .post(self.access.clone())
+            .bearer_auth(&self.access_token)
+            .json(&serde_json::json!({"iss": issuer, "sub": sub, "client_id": client}))
             .send()
-            .await?
-            .error_for_status()?
-            .json()
             .await?;
-        Ok(field(&v, "access_token")?.to_owned())
-    }
-    async fn read(&self, token: &str, url: &str) -> Result<Option<Value>> {
-        ensure!(
-            url.starts_with(&format!("{}/", self.graph)),
-            "invalid pagination origin"
-        );
-        let response = self.http.get(url).bearer_auth(token).send().await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        Ok(Some(response.error_for_status()?.json().await?))
-    }
-    async fn contains(&self, token: &str, mut url: String, key: &str) -> Result<bool> {
-        for _ in 0..1000 {
-            let Some(page) = self.read(token, &url).await? else {
-                return Ok(false);
-            };
-            if page["value"]
-                .as_array()
-                .context("invalid Graph page")?
-                .iter()
-                .any(|row| row[key] == self.group)
-            {
-                return Ok(true);
-            }
-            match page["@odata.nextLink"].as_str() {
-                Some(next) => url = next.to_string(),
-                None => return Ok(false),
-            }
-        }
-        anyhow::bail!("pagination limit")
-    }
-    pub async fn entitled(&self, token: &str, subject: &str) -> Result<bool> {
-        let (tenant, user) = subject.split_once(':').context("malformed subject")?;
-        if tenant != self.tenant {
-            return Ok(false);
-        }
-        let oid = Uuid::parse_str(user)?;
-        let person = format!("{}/users/{oid}", self.graph);
-        let app = format!("{}/servicePrincipals/{}", self.graph, self.application);
-        for target in [&person, &app] {
-            let Some(v) = self
-                .read(token, &format!("{target}?$select=id,accountEnabled"))
-                .await?
-            else {
-                return Ok(false);
-            };
-            if v["accountEnabled"] != true {
-                return Ok(false);
-            }
-        }
-        if !self
-            .contains(token, format!("{person}/memberOf?$select=id"), "id")
-            .await?
-        {
-            return Ok(false);
-        }
-        self.contains(
-            token,
-            format!("{app}/appRoleAssignedTo?$select=principalId"),
-            "principalId",
-        )
-        .await
+        ensure!(response.status() == StatusCode::OK, "policy unavailable");
+        let decision: Value = response.json().await?;
+        decision["allowed"]
+            .as_bool()
+            .context("invalid access decision")
     }
 }

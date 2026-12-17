@@ -1,27 +1,57 @@
 <!DOCTYPE html>
 <html lang="en"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>BitBake credentials · hashserv-rs</title>
+<title>hashserv-rs</title>
 <link rel="stylesheet" href="/main.css"><script defer src="/app.js"></script>
-</head><body>
+</head><body class="signed-out">
 <header><strong><span>#</span> hashserv-rs</strong><button id="logout" hidden>Sign out</button></header>
 <main>
-<p class="eyebrow">BITBAKE &nbsp; / &nbsp; DEVELOPER ACCESS</p>
-<h1>Build credentials</h1>
 <section id="welcome" hidden>
-<p>Sign in with your organization to create a read-only credential for each build machine.</p>
-<a class="primary" href="/login">Sign in with SAML &nbsp; →</a>
+<a class="primary" href="/login">Sign in with SSO</a>
 </section>
 <section id="account" hidden>
-<p>Use one credential per device. Access is read-only. <span id="lifetime"></span></p>
-<form id="create"><label for="label">Device name</label>
-<div><input id="label" required maxlength="80" placeholder="e.g. build-laptop"><button class="primary">Create credential</button></div></form>
+<nav id="nav" aria-label="Portal" hidden>
+<button id="home" aria-pressed="true">My tokens</button>
+<button id="manage" aria-pressed="false">Manage access</button>
+</nav>
+<div id="dashboard">
+<p class="eyebrow">BITBAKE &nbsp; / &nbsp; <span id="role"></span></p>
+<h1>Build credentials</h1>
+<p id="lifetime"></p>
+<section class="inventory" aria-labelledby="inventory-title">
+<div class="row"><h2 id="inventory-title">Hash inventory</h2><small id="asof" aria-live="polite"></small></div>
+<dl id="counts">
+<div><dt>Task mappings</dt><dd id="mappings">–</dd></div>
+<div><dt>Unique unihashes</dt><dd id="unihashes">–</dd></div>
+<div><dt>Output records</dt><dd id="outputs">–</dd></div>
+<div><dt>Methods</dt><dd id="methods">–</dd></div>
+</dl>
+</section>
+<form id="create">
+<div>
+<label for="label">Device name<input id="label" required maxlength="80" placeholder="e.g. build-laptop"></label>
+<label id="scope-field" for="scope" hidden>Token access<select id="scope">
+<option value="read">Read only</option><option value="write">Read and write</option>
+</select></label>
+<button class="primary">Create credential</button>
+</div>
+<small id="write-note" hidden>Write access only works on a read-write endpoint.</small>
+</form>
 <section id="once" hidden><h2>Save this password now</h2>
 <p>Add the first line to <code>~/.netrc</code> and run <code>chmod 600 ~/.netrc</code>. The password is shown once and hidden after 3 minutes.</p>
 <pre id="secret"></pre><button id="copy">Copy .netrc line</button><p>Add this line to <code>conf/local.conf</code>.</p><pre id="config"></pre>
 <button id="hide">I’ve saved it</button></section>
 <div class="row"><h2>Active devices</h2><button id="all" class="danger">Revoke all</button></div>
 <div id="devices"></div>
+</div>
+<section id="admin" hidden>
+<p class="eyebrow">PORTAL &nbsp; / &nbsp; ADMIN</p>
+<h1>Manage access</h1>
+<p>Readers can create read-only tokens. Publishers can also issue write tokens. Removing the publisher role revokes all write tokens for that user.</p>
+<h2>SSO accounts</h2>
+<div id="users"></div>
+<button id="more" hidden>Load more accounts</button>
+</section>
 </section>
 <p id="error" role="alert"></p>
 </main></body></html>

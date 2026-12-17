@@ -1,0 +1,11 @@
+# Layer on top of portal-values.yaml. Use an exact subject from the configured issuer.
+portal:
+  adminSubjects:
+    - "replace-with-oidc-subject"
+servers:
+  builds:
+    mode: readWrite
+    auth: managed
+    replicas: 1
+ingress:
+  server: builds

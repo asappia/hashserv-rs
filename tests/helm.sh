@@ -6,6 +6,19 @@ helm lint --strict "$chart"
 helm template demo "$chart" > /tmp/internal.yaml
 helm template demo "$chart" --set postgresql.mode=external,postgresql.external.host=pg.example.org,postgresql.external.caSecret=db-root > /tmp/external.yaml
 helm template demo "$chart" -f deploy/portal-values.yaml > /tmp/portal.yaml
+helm template demo "$chart" -f deploy/portal-values.yaml --set portal.tokenTTLDays=100 > /tmp/portal100.yaml
+if helm template bad "$chart" -f deploy/portal-values.yaml --set portal.tokenTTLDays=0 >/dev/null 2>&1; then exit 1; fi
+if helm template bad "$chart" -f deploy/portal-values.yaml --set portal.adminSubjects=admin >/dev/null 2>&1; then exit 1; fi
+helm template demo "$chart" -f deploy/single-values.yaml > /tmp/single.yaml
+helm template demo "$chart" -f deploy/portal-values.yaml -f deploy/mixed-values.yaml --set portal.accessMode=policy > /tmp/mixed.yaml
+helm template demo "$chart" -f deploy/portal-values.yaml -f deploy/split-values.yaml > /tmp/split.yaml
+helm template demo "$chart" -f deploy/portal-values.yaml -f deploy/split-values.yaml --set servers.developers.replicas=2,servers.mirror.mode=readOnly > /tmp/scaled.yaml
+helm template demo "$chart" -f deploy/portal-values.yaml --set-json 'servers={}' --set-string ingress.server= > /tmp/portalonly.yaml
+if helm template bad "$chart" -f deploy/portal-values.yaml --set portal.tokenTTL=86400 >/dev/null 2>&1; then exit 1; fi
+helm template demo "$chart" --set servers.mirror.mode=readOnly > /tmp/readonly.yaml
+helm template demo "$chart" -f deploy/portal-values.yaml -f deploy/personal-values.yaml > /tmp/personal.yaml
+if helm template bad "$chart" --set servers.bad.mode=invalid >/dev/null 2>&1; then exit 1; fi
+if helm template bad "$chart" -f deploy/single-values.yaml --set ingress.enabled=true >/dev/null 2>&1; then exit 1; fi
 python3 tests/render.py
 if helm template bad "$chart" --set postgresql.mode=external >/dev/null 2>&1; then exit 1; fi
 helm package "$chart" -d target
@@ -33,8 +46,14 @@ diagnose() {
 }
 helm install local "$chart" --set writer.bootstrapSecret=bootstrap --wait --timeout 4m || { diagnose; exit 1; }
 # Second release connects to a database outside that release.
-helm install remote "$chart" --set postgresql.mode=external,postgresql.external.host=local-hashserv-postgres,postgresql.external.sslmode=disable --wait --timeout 3m || { diagnose; exit 1; }
+helm install remote "$chart" -f deploy/single-values.yaml --set postgresql.mode=external,postgresql.external.host=local-hashserv-postgres,postgresql.external.sslmode=disable --wait --timeout 3m || { diagnose; exit 1; }
 test "$(kubectl get statefulset -o name | wc -l)" -eq 1
 test "$(kubectl get pvc -o name | wc -l)" -eq 1
 python3 tests/cluster.py
+# Query with the actual portal database role. Only aggregate rows are visible.
+kubectl exec local-hashserv-postgres-0 -- sh -ec '
+  export PGPASSWORD="$PORTAL_PASSWORD"
+  psql -h 127.0.0.1 -U hashserv_portal -d hashserv -v ON_ERROR_STOP=1 -c "SELECT * FROM hs_hash_stats"
+  if psql -h 127.0.0.1 -U hashserv_portal -d hashserv -c "SELECT * FROM unihashes_v3 LIMIT 1" 2>/dev/null; then exit 1; fi
+'
 helm uninstall remote local

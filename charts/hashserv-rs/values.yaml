@@ -23,6 +23,11 @@ postgresql:
     writerUser: hashserv_writer
     readerUser: hashserv_reader
     portalUser: hashserv_portal
+# Set servers to a map of named endpoints to replace the default pair.
+# Each entry has mode (readOnly/readWrite), auth (native/managed/mixed),
+# replicas and optional bootstrapSecret and resources.
+servers: null
+# Compatibility settings for the default pair.
 writer:
   replicas: 1
   # Supply admin-user and admin-password only during bootstrap.
@@ -35,21 +40,27 @@ portal:
   enabled: false
   existingSecret: hashserv-identity
   syncPeriod: 60
-  tokenTTL: 86400
+  # Lifetime of newly created or rotated device credentials in whole days.
+  tokenTTLDays: 90
   publicUrl: ""
   bitbakeEndpoint: ""
   issuer: ""
   clientId: ""
-  samlAlias: entra-saml
-  tenantId: ""
-  enterpriseAppId: ""
+  # Exact OIDC subject strings for portal administrators. No first-user admin.
+  adminSubjects: []
+  # Live checks use a SCIM 2.0 base URL or an HTTPS policy decision URL.
+  accessMode: scim
+  accessUrl: ""
   readerGroupId: ""
-  graphClientId: ""
+  directoryClaim: sub
 ingress:
   enabled: false
   className: ""
   annotations: {}
-  readerHost: ""
+  # Expose exactly one selected endpoint. The portal host is separate.
+  server: reader
+  serverHost: ""
+  readerHost: ""  # legacy fallback for serverHost
   portalHost: ""
   tlsSecret: ""
 resources:

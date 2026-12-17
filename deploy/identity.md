@@ -1,34 +1,68 @@
-# SAML and personal BitBake credentials
+# SSO and personal BitBake credentials
 
-## Trust boundary
+## Login
 
-Entra ID is the SAML identity provider. Keycloak acts as the SAML service provider and issues signed OIDC ID tokens to the Rust confidential client. The Rust process never accepts SAML XML, email-based identity headers, browser-supplied permissions or an Entra password. This deployment requires the broker. Configuring a SAML metadata URL directly on the Rust process is unsupported.
+Use an OpenID Connect (OIDC) provider directly, or configure a broker to accept SAML 2.0 from the organization's SSO provider. The portal uses the same OIDC interface in both cases. The public login page contains the service name and **Sign in with SSO**.
 
-1. Create a dedicated enterprise application in the expected tenant. Require assignment, assign the designated reader security group directly and limit administration of that group. Set up the Keycloak SAML broker endpoint and audience in Entra. Require signatures, issuer, audience, destination, correlation and expiry validation in the broker. Test certificate rollover and reject replayed responses.
-2. Disable password login, automatic account linking by email, local registration and account linking from other providers for this realm or dedicated browser flow. Require the Entra broker for the portal and force a fresh login. Keep the broker alias equal to portal.samlAlias.
-3. Register a confidential authorization-code client. Set an exact HTTPS callback of `https://credentials.example.org/callback`, allow PKCE S256, and use RS256. Restrict allowed origins. The issuer must be the exact Keycloak realm URL without a trailing slash.
-4. Map the trusted Entra tenant and object identifiers to signed string claims `tid` and `oid`. Map the current broker session's identity provider alias to `idp` using a session mapper. Never source the alias from an editable profile field. Set the ID token audience and authorized party to the portal client ID. Include `sub`, `iat`, `auth_time`, `nonce`, `exp`, and `iss`. The portal checks login freshness within five minutes. Use synchronized clocks.
-5. Register a confidential Graph application in the same tenant. Give it admin-consented application access to read the enabled state of users and the enterprise service principal, direct group membership and app role assignments. Verify each request below using the deployed app in staging. No Graph write access is used. Set portal.enterpriseAppId to the **service principal object ID** of the SAML application. Set portal.graphClientId to the **client ID** of the Graph app.
-6. Store two separate confidential client secrets and a random device key (at least 32 random bytes, e.g. 64 hexadecimal characters) in the identity Secret. Provision the same key to all managed readers. Treat a key rotation as invalidating issued credentials. Force re-enrollment after rotation. Strip query strings from ingress logs and never record Authorization, Cookie, Set-Cookie or response bodies.
+1. Register a confidential authorization code client with PKCE S256, client_secret_basic, RS256 ID tokens and an exact redirect URI such as `https://credentials.example.org/callback`. Require a fresh login and an auth_time claim. Restrict the app to authorized users.
+2. Set portal.issuer to the exact HTTPS issuer and portal.clientId to the registered client. The portal loads /.well-known/openid-configuration relative to the issuer at startup. The returned issuer must match exactly. Authorization, token and JWKS endpoints come from that document. The client secret goes in the oidc-secret Secret key.
+3. The portal validates the signature, issuer, audience, nonce, freshness, expiry, subject and authorized party when supplied or required for multiple audiences. Use immutable subject identifiers. Never link identities by email. For SAML, enforce assertion signature, destination, audience, freshness, replay prevention and the expected upstream login method at the broker.
+4. Select one live authorization source below. Give it an independent read-only bearer credential in access-token. Provision the same random device-key on all managed and mixed endpoints and on the portal. Use at least 32 bytes of entropy. Rotating this key requires issuing new credentials.
+5. Use TLS at ingress and suppress callback query strings, cookies, authorization headers and response bodies in logs. The portal runs one replica because pending logins and 15-minute sessions are in memory. Restarting it requires a new login. Device verifiers and grants persist.
 
-The portal runs as a single replica because its pending logins and 15-minute browser sessions are in memory. Restarting it requires users to sign in again. Device verifiers and entitlement records persist across restarts. The deployment uses a Recreate strategy for the portal. Configure availability and operational limits with this in mind.
+## Ongoing access
 
-## Entitlement decisions
+The SSO provider authenticates users. An independent HTTPS access service checks whether each user still qualifies for a token. Configure it at login, creation, rotation and for the periodic worker with one of these settings.
 
-| Check | Graph v1.0 |
-|---|---|
-| Enabled user | GET /users/{oid}?$select=id,accountEnabled |
-| Enabled enterprise application | GET /servicePrincipals/{servicePrincipalId}?$select=id,accountEnabled |
-| Direct group membership | GET /users/{oid}/memberOf?$select=id |
-| Reader group assigned to application | GET /servicePrincipals/{servicePrincipalId}/appRoleAssignedTo?$select=principalId |
+| portal.accessMode | portal.accessUrl | Required response |
+|---|---|---|
+| scim | SCIM 2.0 base, e.g. https://directory.example.org/scim/v2 | GET /Users/{id} returns the same id, active set to true and groups containing the configured portal.readerGroupId as a value |
+| policy | HTTPS decision endpoint | POST a JSON object with iss, sub and client_id. Return HTTP 200 and a JSON object with a Boolean allowed field |
 
-The configured group must match both lists. Any assignment to this dedicated app counts. Nested membership, role-specific access and arbitrary Conditional Access changes are outside this policy. The checker follows same-origin pagination and uses a client credentials token. A confirmed denial increments the grant epoch, revokes all devices and invalidates browser sessions in a transaction. An older positive response cannot reverse that change. Re-enabling a denied principal requires a new login and newly issued credentials.
+SCIM uses the signed sub claim as the directory identifier by default. Use portal.directoryClaim for a different immutable, administrator-controlled claim. A missing account (404), disabled user or absent reader group denies access. Ensure the SCIM service returns complete group membership. Use policy mode when access depends on other application assignments, nested groups or additional rules. For example, a decision endpoint receives the following body.
 
-A directory error blocks issuance and rotation. Existing credentials stop working when the last successful decision is older than 180 seconds by default. Polling runs 60 seconds after the previous pass, with up to eight subjects checked concurrently. Include Graph propagation and reconciliation time when measuring revocation. A temporary outage can recover access for an otherwise valid credential. A confirmed denial permanently revokes it. A managed reader checks each operation and polls idle sessions every second. Revoking an Entra browser session alone does not automatically revoke a BitBake token. Use **Revoke all** or remove directory access. For emergency containment, isolate the reader Service and stop the reader pods while CI keeps its separate writer.
+```json
+{"iss":"https://sso.example.org","sub":"user-17","client_id":"hashserv-portal"}
+```
+
+A positive response is `{"allowed":true}`. Return `{"allowed":false}` for a confirmed denial. Return a non-success status for temporary service failures. Both modes use a bearer credential and reject redirects.
+
+A confirmed denial revokes all devices, increments the subject epoch and invalidates browser sessions. An older positive decision cannot reverse a committed denial. The portal blocks issuance on errors. Managed access expires after 180 seconds without a successful check by default. The worker waits 60 seconds between passes and checks up to eight users concurrently. Each server checks managed credentials on every request and polls idle sessions every second. A temporary outage may recover, while confirmed revocation requires a new login and credential. Signing out of SSO alone may leave directory access unchanged.
+
+**Upgrade note.** Configure the generic issuer and access service, provision access-token and reissue any portal credentials created under the previous provider-specific subject format. Previous grants cannot be safely associated by email. Revoke old grants before cutover. Native accounts are unchanged.
+
+## Roles and token permissions
+
+Configure the initial portal administrators with the exact, case-sensitive `sub` values issued to this OIDC client. Review this list whenever the issuer or client changes. The default is empty. Everyone must pass SSO and the live access check, including administrators.
+
+```yaml
+portal:
+  adminSubjects:
+    - "operator-17"
+  tokenTTLDays: 100
+```
+
+| Role | Portal actions | BitBake access |
+|---|---|---|
+| Reader | Create, rotate and revoke personal tokens | `@read` |
+| Publisher | Same, plus **Read and write** on new tokens | `@read` and `@report` with a write token on a read-write endpoint |
+| Portal admin | Assign or remove Publisher in **Manage access**, including on their own account | Independent Reader or Publisher role. No database or native account administration through a personal token |
+
+Users appear in **Manage access** after the first successful login. Verify the immutable subject with the SSO administrator before granting publishing. Only the deployment configuration grants portal administration. For standalone use, set `HS_ADMIN_SUBJECTS` to a JSON array of strings. The portal audits role changes with actor and target.
+
+New tokens default to read only. Promotion leaves existing tokens unchanged. Rotation preserves the token's scope. Removing Publisher revokes all of the user's write tokens, including open connections. A later promotion requires a new write token. Read-only credentials remain valid. A confirmed SSO denial removes the publisher grant and revokes all tokens.
+
+A read-only endpoint caps every personal token at `@read`. A managed or mixed read-write endpoint also checks the publisher grant and token scope inside the write transaction. This permits both report and report-equiv. Personal tokens cannot administer users or perform database maintenance. Use [personal-values.yaml](personal-values.yaml) for a managed read-write endpoint. For installations that separate users and publishers, keep the public endpoint read-only.
+
+## Hash inventory
+
+Every signed-in user can see counts across the connected database. Task mappings count method and taskhash pairs. Unique unihashes count distinct unihash values across all methods. Output records count rows in outhashes_v2. Methods count distinct methods in unihashes_v3. The portal caches the aggregate for 60 seconds per process. Reload the dashboard for a new snapshot. On large databases, measure the cost of the distinct counts during staging. The PostgreSQL portal role reads only the aggregate view for this feature.
 
 ## User flow and API
 
-Sign in, enter a device label and create a credential. The server fixes the role to @read and generates a unique username and a random 48-byte password. It stores only a keyed HMAC-SHA-256 verifier bound to that username. There are at most ten live devices per principal. The default lifetime is 24 hours. Rotation invalidates the previous verifier and retains the device name.
+Sign in, enter a device label and create a credential. The server checks the requested scope and generates a unique username and a random 48-byte password. It stores only a keyed HMAC-SHA-256 verifier bound to that username. There are at most ten live devices per principal. The default lifetime is **90 days**. Select **Rotate token** next to a device to invalidate its previous token immediately. Rotation keeps the username and scope, generates a new password and restarts the full lifetime. Replace that device’s entry in ~/.netrc.
+
+Set the lifetime in whole days, as shown in the 100-day example above. Each day is 24 hours from issuance. This setting affects only new and rotated tokens. Existing tokens keep their expiration date. Revocation and the directory checks above continue to apply throughout the lifetime. When upgrading, replace the old portal.tokenTTL value in seconds with portal.tokenTTLDays in days.
 
 Copy the line displayed by the portal into a private `~/.netrc` file. Use the exact same WSS address including port and path in local.conf. Replace a previous entry for that address when rotating. Never commit the password.
 
@@ -49,13 +83,16 @@ Use a signature handler that supports hash equivalence. Check the revision used 
 
 | Request | Behavior |
 |---|---|
-| GET /login, GET /callback | One-use login state, nonce, PKCE, signed ID token and current Graph checks |
+| GET /login, GET /callback | One-use login state, nonce, PKCE, signed ID token and current access checks |
 | GET /api/devices | Return this principal's live devices, endpoint, TTL and CSRF token. No password is returned |
-| POST /api/devices | JSON action create with label, rotate or revoke with username, or revoke-all |
+| POST /api/devices | JSON action create with label and optional scope `read` or `write`, rotate or revoke with username, or revoke-all |
+| GET /api/stats | Authenticated aggregate snapshot with a Unix timestamp |
+| GET /api/admin/users | Admin only. Active accounts in pages of 50. Pass next as the after query parameter |
+| POST /api/admin/users | Admin only. Supply the numeric grant id and role `reader` or `publisher` |
 | POST /logout | End the browser session. Existing device credentials remain usable |
 
-Send the session cookie and the X-CSRF-Token header on mutations. Credentials are returned only on creation or rotation. The UI hides the returned password after three minutes or on dismissal. Clear the clipboard after saving it. Portal session and state cookies require secure HTTPS. Keep the ingress private until testing real SAML, the Graph application permissions and revocation with a disposable account.
+Send the session cookie and the X-CSRF-Token header on mutations. Credentials are returned only on creation or rotation. The UI hides the returned password after three minutes or on dismissal. Clear the clipboard after saving it. Portal session and state cookies require secure HTTPS. Keep the ingress private until testing real SSO, the live access policy and revocation with a disposable account.
 
 ## Runtime settings
 
-The Helm [values file](../charts/hashserv-rs/values.yaml) and [example](portal-values.yaml) map to HS_PORTAL_URL, HS_BITBAKE_ENDPOINT, HS_OIDC_ISSUER, HS_OIDC_CLIENT, HS_OIDC_SECRET, HS_SAML_ALIAS, HS_TENANT_ID, HS_ENTERPRISE_APP, HS_READER_GROUP, HS_GRAPH_CLIENT, HS_GRAPH_SECRET, HS_DEVICE_KEY, HS_TOKEN_TTL, HS_MAX_STALENESS and HS_SYNC_PERIOD. Durations are in seconds. Only debug builds support the explicitly configured loopback identity fixture used by the tests.
+The Helm [values file](../charts/hashserv-rs/values.yaml) and [example](portal-values.yaml) supply HS_PORTAL_URL, HS_BITBAKE_ENDPOINT, HS_OIDC_ISSUER, HS_OIDC_CLIENT, HS_OIDC_SECRET, HS_ACCESS_MODE, HS_ACCESS_URL, HS_ACCESS_TOKEN, HS_DIRECTORY_CLAIM, HS_READER_GROUP, HS_ADMIN_SUBJECTS, HS_DEVICE_KEY, HS_TOKEN_TTL_DAYS, HS_MAX_STALENESS and HS_SYNC_PERIOD. The last two settings use seconds. For standalone deployments, HS_TOKEN_TTL_DAYS takes precedence over the legacy HS_TOKEN_TTL in seconds. Only debug builds accept explicitly enabled loopback HTTP identity fixtures.

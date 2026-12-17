@@ -1,4 +1,4 @@
-"""Exercise real HTTP, signed OIDC, Graph paging, and WSS using ephemeral keys."""
+"""Exercise real HTTP, signed OIDC, SCIM, policy decisions, and WSS using ephemeral keys."""
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import base64
@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, unquote
 import uuid
 
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -23,8 +23,7 @@ from integration import ADMIN, METHOD, client, denied, digest, server
 
 private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 public = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private.public_key()))
-ids = {k: str(uuid.uuid4()) for k in ("TENANT_ID", "READER_GROUP", "ENTERPRISE_APP", "GRAPH_CLIENT")}
-oid = str(uuid.uuid4())
+principal = "build-user:17"
 state = {"mode": "normal"}
 
 
@@ -39,49 +38,61 @@ class Broker(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(data).encode())
 
     def do_POST(self):
-        form = parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
-        if self.path.endswith("/oauth2/v2.0/token"):
-            assert form["grant_type"] == ["client_credentials"]
-            return self.reply({"access_token": "fixture"})
-        assert self.path.endswith("/openid-connect/token")
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/access":
+            assert self.headers["Authorization"] == "Bearer fixture"
+            request = json.loads(body)
+            assert request["iss"] == authority + "/issuer"
+            assert request["client_id"] == "portal" and request["sub"]
+            if state["mode"] == "offline":
+                return self.reply({}, 503)
+            if state["mode"] == "redirect":
+                return self.reply({"allowed":True}, 302)
+            return self.reply({"allowed":state["mode"] == "normal"})
+        form = parse_qs(body.decode())
+        assert self.path == "/sign-in/exchange"
         assert self.headers["Authorization"].startswith("Basic ")
         pkce = hashlib.sha256(form["code_verifier"][0].encode()).digest()
         assert base64.urlsafe_b64encode(pkce).decode().rstrip("=") == state["challenge"]
         now = int(time.time())
-        claims = dict(iss=authority + "/realms/fixture", sub=oid, aud="portal", azp="portal",
-                      iat=now, auth_time=now, exp=now+300, tid=ids["TENANT_ID"], oid=oid,
-                      nonce=state["nonce"], idp="entra-saml")
-        if "other" in state:
-            claims["sub"] = claims["oid"] = state["other"]
+        claims = dict(iss=authority + "/issuer", sub=state.get("other", principal),
+                      aud="portal", iat=now, auth_time=now, exp=now+300, nonce=state["nonce"])
         mode = form["code"][0]
-        if mode in ("nonce", "tid", "idp", "aud", "iss"):
+        if mode in ("nonce", "azp", "aud", "iss"):
             claims[mode] = "wrong"
+        if mode == "no-sub":
+            del claims["sub"]
         if mode == "expired":
             claims["exp"] = now-90
         key = private if mode != "signature" else rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.reply({"id_token": jwt.encode(claims, key, algorithm="RS256", headers={"kid":"a"})})
 
     def do_GET(self):
-        if self.path.endswith("/certs"):
+        if self.path == "/issuer/.well-known/openid-configuration":
+            return self.reply({"issuer":authority+"/issuer",
+                               "authorization_endpoint":authority+"/authorize",
+                               "token_endpoint":authority+"/sign-in/exchange",
+                               "jwks_uri":authority+"/public-keys"})
+        if self.path == "/public-keys":
             return self.reply({"keys":[dict(public, kid="a", use="sig")]})
         assert self.headers["Authorization"] == "Bearer fixture"
+        assert self.path.startswith("/scim/v2/Users/")
         mode = state["mode"]
         if mode == "offline":
             return self.reply({}, 503)
-        path = urlsplit(self.path).path
-        if path.endswith("/memberOf"):
-            return self.reply({"value":[], "@odata.nextLink":authority + "/v1.0/page2"})
-        if path.endswith("/page2"):
-            return self.reply({"value":[] if mode == "group" else [{"id":ids["READER_GROUP"]}]})
-        if path.endswith("/appRoleAssignedTo"):
-            return self.reply({"value":[] if mode == "assignment" else [{"principalId":ids["READER_GROUP"]}]})
-        self.reply({"accountEnabled": not (mode == "disabled" and "/users/" in path)})
+        if mode == "deleted":
+            return self.reply({}, 404)
+        user = unquote(self.path.rsplit("/", 1)[1])
+        self.reply({"id":user, "active":mode != "disabled",
+                    "groups":[] if mode == "group" else [{"value":"builders"}]},
+                   302 if mode == "redirect" else 200)
 
 
 def login(base, code="ok"):
     r = requests.get(base+"/login", allow_redirects=False, timeout=5)
     q = parse_qs(urlsplit(r.headers["location"]).query)
-    assert q["kc_idp_hint"] == ["entra-saml"] and q["code_challenge_method"] == ["S256"]
+    assert urlsplit(r.headers["location"]).path == "/authorize"
+    assert q["code_challenge_method"] == ["S256"]
     state.update(nonce=q["nonce"][0], challenge=q["code_challenge"][0])
     cookie = r.headers["Set-Cookie"].split(";")[0]
     def callback():
@@ -117,26 +128,121 @@ def check(db, directory):
         ro = enter(server(db, "-r", "--managed-only", "--tls-cert", cert, "--tls-key", key,
                           address="wss://127.0.0.1:0", env=common))
         ro2 = enter(server(db, "-r", "--managed-only", env=common))
-        settings = {**common, **{"HS_"+k:v for k,v in ids.items()}, "HS_SAML_ALIAS":"entra-saml",
+        mixed = enter(server(db, "--mixed-auth", env=common))
+        personal = enter(server(db, "--managed-only", env=common))
+        settings = {**common, "HS_ACCESS_MODE":"scim", "HS_ACCESS_URL":authority+"/scim/v2",
+                    "HS_READER_GROUP":"builders", "HS_ACCESS_TOKEN":"fixture",
                     "HS_BITBAKE_ENDPOINT":ro, "HS_SYNC_PERIOD":"1", "HS_TEST_AUTHORITY":authority,
-                    "HS_OIDC_ISSUER":authority+"/realms/fixture", "HS_PORTAL_URL":"https://portal.invalid",
-                    "HS_OIDC_CLIENT":"portal", "HS_OIDC_SECRET":"fixture", "HS_GRAPH_SECRET":"fixture"}
+                    "HS_OIDC_ISSUER":authority+"/issuer", "HS_PORTAL_URL":"https://portal.invalid",
+                    "HS_OIDC_CLIENT":"portal", "HS_OIDC_SECRET":"fixture",
+                    "HS_ADMIN_SUBJECTS":json.dumps(["operator:17"])}
+        # Exercise the binary default on SQLite and an explicit override on PostgreSQL.
+        days = 90
+        if str(db).startswith("postgres"):
+            days = 100
+            settings.update(HS_ACCESS_MODE="policy", HS_ACCESS_URL=authority+"/access")
+            settings["HS_TOKEN_TTL_DAYS"] = str(days)
+        ttl = days * 86400
         base = "http://" + enter(server(db, "--portal-bind", "127.0.0.1:0", env=settings))
         assert requests.get(base, timeout=5).status_code == 200
-        for mode in ("nonce","tid","idp","aud","iss","signature","expired"):
+        for mode in ("nonce","azp","no-sub","aud","iss","signature","expired"):
             login(base, mode)
         session = login(base)
         url = base+"/api/devices"
 
         def action(name, code=200, **data):
+            started = int(time.time())
             r = requests.post(url, headers=session, json=dict(action=name, **data), timeout=8)
             assert r.status_code == code, (name, r.status_code)
             if code == 200:
-                return r.json()
+                result = r.json()
+                if name in ("create", "rotate"):
+                    assert started + ttl <= result["expires"] <= int(time.time()) + ttl
+                return result
 
         assert requests.post(url, headers={"Cookie":session["Cookie"]}, json={"action":"create"}, timeout=5).status_code == 403
+        state["mode"] = "redirect"
+        action("create", 403, label="refuse unexpected status")
+        state["mode"] = "normal"
         first = action("create", label="laptop")
-        assert first["token"] not in requests.get(url, headers=session, timeout=5).text
+        listing = requests.get(url, headers=session, timeout=5)
+        assert first["token"] not in listing.text
+        assert listing.json()["ttl"] == ttl
+        assert listing.json()["devices"][0]["expires"] == first["expires"]
+        with client(mixed) as publisher, client(mixed, first) as reader:
+            publisher.report_unihash("ci", METHOD, digest("ci"), digest("ci"))
+            assert reader.get_unihash(METHOD, "ci") == digest("ci")
+            assert reader.report_unihash("user", METHOD, digest("ci"), digest("other"))["unihash"] == digest("ci")
+            assert publisher.get_unihash(METHOD, "user") is None
+            denied(lambda: reader.refresh_token())
+        # Authority is independent of the order in which users first sign in.
+        users = base + "/api/admin/users"
+        stats = base + "/api/stats"
+        assert not listing.json()["admin"] and listing.json()["role"] == "reader"
+        assert listing.json()["devices"][0]["scope"] == "read"
+        assert requests.get(stats, timeout=5).status_code == 401
+        assert requests.get(users, headers=session, timeout=5).status_code == 403
+        action("create", 403, scope="write", label="forbidden")
+        action("rotate", 403, username=first["username"], scope="write")
+        state["other"] = "operator:17"
+        operator = login(base)
+        del state["other"]
+        assert requests.get(url, headers=operator, timeout=5).json()["admin"]
+
+        def roster():
+            return requests.get(users, headers=operator, timeout=5).json()["users"]
+
+        target = next(u for u in roster() if u["subject"] == principal)
+        assert not target["admin"] and target["role"] == "reader"
+
+        def assign(role, headers=operator, status=200):
+            r = requests.post(users, headers=headers, json={"id":target["id"],"role":role}, timeout=8)
+            assert r.status_code == status, r.status_code
+
+        assign("publisher", session, 403)
+        assign("publisher", {"Cookie": operator["Cookie"]}, 403)
+        assign("admin", status=403)
+        assign("publisher")
+        assert requests.get(url, headers=session, timeout=5).json()["role"] == "publisher"
+        assert next(u["role"] for u in roster() if u["subject"] == principal) == "publisher"
+        # An existing token and a new unscoped token remain read-only.
+        default = action("create", label="default")
+        for device in (first, default):
+            with client(mixed, device) as c:
+                assert c.get_user()["permissions"] == ["@read"]
+        write = action("create", label="publisher", scope="write")
+        write = action("rotate", username=write["username"])
+        with client(mixed, write) as c:
+            assert c.get_user()["permissions"] == ["@read", "@report"]
+            c.report_unihash("published", METHOD, digest("published"), digest("published"))
+            assert admin.get_taskhash(METHOD, "published", True)["owner"] == write["username"]
+            denied(lambda: c.new_user("forbidden", ["@all"]))
+        with client(ro, write) as c:
+            assert c.get_user()["permissions"] == ["@read"]
+            c.report_unihash("blocked", METHOD, digest("blocked"), digest("blocked"))
+            assert admin.get_unihash(METHOD, "blocked") is None
+        with client(personal, write) as c:
+            c.report_unihash_equiv("duplicate", METHOD, digest("published"))
+            assert admin.get_unihash(METHOD, "duplicate") == digest("published")
+            assign("reader")
+            denied(lambda: c.get_taskhash(METHOD, "published"))
+        with client(mixed, first) as c:
+            assert c.get_unihash(METHOD, "published") == digest("published")
+        assign("publisher")
+        with client(mixed, write) as c:
+            denied(lambda: c.get_taskhash(METHOD, "published"))
+        assign("reader")
+        action("create", 403, label="blocked", scope="write")
+        action("revoke", username=default["username"])
+        counts = requests.get(stats, headers=session, timeout=8).json()
+        assert set(counts) == {"mappings","outputs","unihashes","methods","asOf"}
+        assert counts["mappings"] >= 4 and counts["methods"] >= 1
+        assert counts["outputs"] >= 3 and counts["unihashes"] >= 3
+        if days == 90:
+            assert (counts["mappings"], counts["outputs"], counts["unihashes"], counts["methods"]) == (4,3,3,1)
+            with sqlite3.connect(db) as c:
+                assert c.execute("SELECT count(*) FROM hs_audit WHERE action='grant-publisher'").fetchone()[0] == 2
+        print("Role assignment, personal reports, read-only cap, demotion and hash counts passed")
         original = session
         state["other"] = str(uuid.uuid4())
         session = login(base)
@@ -149,6 +255,8 @@ def check(db, directory):
             assert live.get_user()["permissions"] == ["@read"]
             assert live.get_unihash(METHOD, "a") == digest("a")
             current = action("rotate", username=first["username"])
+            assert current["username"] == first["username"]
+            assert current["token"] != first["token"]
             denied(lambda: live.get_unihash(METHOD, "a"))
         with client(writer, current) as c:
             denied(lambda: c.get_taskhash(METHOD, "a"))
@@ -165,10 +273,15 @@ def check(db, directory):
             assert wire.readline() == b""
         with client(ro, current) as c:
             denied(lambda: c.get_taskhash(METHOD, "a"))
-        for mode in ("disabled","group","assignment","offline"):
+        failures = ["disabled","group","deleted","offline"] if days == 90 else ["assignment","offline"]
+        for mode in failures:
             session = login(base)
-            device = action("create", label="test")
-            with client(ro,device) as a, client(ro2,device) as b:
+            if mode == failures[0]:
+                assign("publisher")
+                device = action("create", label="test", scope="write")
+            else:
+                device = action("create", label="test")
+            with client(ro,device) as a, client(mixed,device) as b:
                 for reader in (a,b):
                     assert reader.get_unihash(METHOD, "a") == digest("a")
                 state["mode"] = mode
@@ -178,12 +291,15 @@ def check(db, directory):
                 while requests.get(url, headers=session, timeout=3).status_code == 200:
                     assert time.monotonic()<limit, "grant remained active"
                     time.sleep(0.25)
+                assert requests.get(stats, headers=session, timeout=5).status_code == 401
                 for reader in (a,b):
                     denied(lambda: reader.get_unihash(METHOD, "a"))
                 assert admin.report_unihash(mode, METHOD, digest(mode), digest(mode))["unihash"] == digest(mode)
                 state["mode"] = "normal"
             if mode != "offline":
                 session = login(base)
+                assert requests.get(url, headers=session, timeout=5).json()["role"] == "reader"
+                action("create", 403, label="lost access", scope="write")
                 with client(ro, device) as c:
                     denied(lambda: c.get_taskhash(METHOD, "a"))
         session = login(base)
@@ -193,7 +309,8 @@ def check(db, directory):
             with sqlite3.connect(db) as c:
                 assert first["token"] not in "\n".join(c.iterdump())
                 assert c.execute("SELECT count(*) FROM hs_audit WHERE action='deny'").fetchone()[0] >= 3
-        print("OIDC, CSRF, WSS, Graph denial, stale data and live streams on two readers passed")
+        print(f"{days}-day token issuance and rotation passed")
+        print(settings["HS_ACCESS_MODE"], "OIDC, CSRF, WSS, revocation, stale data and mixed access passed")
 
 
 if __name__ == "__main__":
