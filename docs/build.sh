@@ -15,7 +15,9 @@ export CARGO_TARGET_DIR="$PWD/target/doc-build"
 if [[ "${1:-}" == "--use-ci-screenshots" && "${GITHUB_ACTIONS:-}" == "true" ]]; then
     export CARGO_TARGET_DIR="$PWD/target"
 fi
-export RUSTDOCFLAGS="-D warnings --html-after-content docs/rustdoc-footer.html"
+# Cargo runs rustdoc in the directory containing each manifest. Pass the
+# absolute footer path as a single argument, even when the checkout has spaces.
+export CARGO_ENCODED_RUSTDOCFLAGS=$'-Dwarnings\x1f--html-after-content\x1f'"$PWD/docs/rustdoc-footer.html"
 cargo test --locked --doc
 mkdir -p target/site/api
 build_reference() {
