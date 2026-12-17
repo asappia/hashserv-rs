@@ -1,33 +1,143 @@
-name: Rust and BitBake compatibility
-on:
-  push:
-  pull_request:
-  workflow_dispatch:
-
+name: Compatibility
+on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
-
 jobs:
-  smoke:
+  responsive:
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - name: Build and test the Rust model
+      - name: Chrome at phone, tablet and desktop sizes
         run: |
-          cargo test --all-targets
-          cargo build --example loopback
-      - name: Get pinned upstream client and reference server
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+          python3 -m venv .venv
+          .venv/bin/pip install playwright
+          .venv/bin/python tests/responsive.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: responsive-screenshots
+          path: target/screenshots/
+          retention-days: 7
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-linux-${{ hashFiles('Cargo.lock') }}-v2
+          restore-keys: cargo-linux-
+      - name: Check and compile
+        run: |
+          cargo fmt --all -- --check
+          cargo test --locked --quiet --all-targets
+          cargo build --locked --quiet --bins --example loopback
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: test-executables
+          path: |
+            target/debug/hashserv-rs
+            target/debug/examples/loopback
+          retention-days: 1
+          if-no-files-found: error
+
+  integration:
+    needs: rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [runqueue, clients, upstream, database, helm]
+    services:
+      postgres:
+        image: ${{ matrix.suite == 'database' && 'postgres:16-alpine' || '' }}
+        env:
+          POSTGRES_PASSWORD: integration
+          POSTGRES_DB: hashserv
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d hashserv"
+          --health-interval 3s --health-timeout 3s --health-retries 15
+    env:
+      TEST_POSTGRES: postgres://postgres:integration@127.0.0.1:5432/hashserv
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: test-executables
+          path: target/debug
+      - run: chmod +x target/debug/hashserv-rs target/debug/examples/loopback
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: openembedded/bitbake
           ref: 7f7ae8cd58993a389adbd130b07ea5de8415d2f9
           path: upstream
           persist-credentials: false
-      - name: Run identical scenarios against both servers
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        if: matrix.suite == 'clients'
+        with:
+          repository: openembedded/bitbake
+          ref: 6b443060ee96a62efb94723c97f22b51c9b20507
+          path: legacy
+          persist-credentials: false
+      - name: Prepare BitBake environment
         run: |
-          export PYTHONPATH="$PWD/upstream/lib"
+          python3 -m venv .venv
+          source .venv/bin/activate
+          pip install websockets==15.0.1 requests "PyJWT[crypto]>=2.10,<3" pyyaml "sqlalchemy[asyncio]>=2,<3" asyncpg
+          echo "PYTHONPATH=$PWD/upstream/lib" >> "$GITHUB_ENV"
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: BitBake runqueue builds and setscene
+        if: matrix.suite == 'runqueue'
+        run: |
+          export LANG=en_US.UTF-8
+          export LC_ALL=en_US.UTF-8
+          timeout 180 python3 tests/build.py
+      - name: Shared databases, migration, rollback and concurrent writers
+        if: matrix.suite == 'database'
+        run: python3 tests/integration.py
+      - name: Portal login, WSS, Graph revocation and token isolation
+        if: matrix.suite == 'database'
+        run: python3 tests/portal.py
+      - name: Compare clients and test WSS
+        if: matrix.suite == 'clients'
+        run: |
           python3 tests/client_smoke.py
           python3 tests/client_smoke.py --binary target/debug/examples/loopback
+
+          python3 compat/probe.py --server target/debug/hashserv-rs --expect-open denied
+          python3 compat/check_wss.py --server target/debug/hashserv-rs
+      - name: Header and frame boundaries, IPv6 and UTF-8
+        if: matrix.suite == 'clients'
+        run: python3 tests/protocol.py
+      - name: BitBake 2.8.1 user credentials
+        if: matrix.suite == 'clients'
+        run: |
+          export PYTHONPATH="$PWD/legacy/lib"
+          python3 compat/probe.py --server target/debug/hashserv-rs --expect-open denied
+          python3 compat/check_wss.py --server target/debug/hashserv-rs
+      - name: Helm with internal and external PostgreSQL on kind
+        if: matrix.suite == 'helm'
+        run: bash tests/helm.sh
+      - name: Run BitBake test cases on Rust processes
+        if: matrix.suite == 'upstream'
+        run: python3 tests/upstream.py
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: matrix.suite == 'helm'
+        with:
+          name: helm-chart
+          path: target/hashserv-rs-*.tgz
+          if-no-files-found: error

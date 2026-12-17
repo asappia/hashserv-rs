@@ -1,0 +1,42 @@
+{{- $ing := .Values.ingress -}}
+{{- if $ing.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "hs.name" . }}
+  {{- with $ing.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if $ing.className }}
+  ingressClassName: {{ $ing.className }}
+  {{- end }}
+  tls:
+    - secretName: {{ required "provide ingress.tlsSecret" $ing.tlsSecret }}
+      hosts:
+        - {{ required "provide ingress.readerHost" $ing.readerHost }}
+        {{- if .Values.portal.enabled }}
+        - {{ required "provide ingress.portalHost" $ing.portalHost }}
+        {{- end }}
+  rules:
+    - host: {{ $ing.readerHost }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "hs.name" . }}-reader
+                port: {name: http}
+    {{- if .Values.portal.enabled }}
+    - host: {{ $ing.portalHost }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "hs.name" . }}-portal
+                port: {name: http}
+    {{- end }}
+{{- end }}

@@ -1,0 +1,166 @@
+{{- $p := .Values.portal -}}
+{{- $pg := .Values.postgresql -}}
+{{- $ca := and (eq $pg.mode "external") $pg.external.caSecret -}}
+{{- $managed := or .Values.reader.managedOnly $p.enabled -}}
+{{- $image := printf "%s:%s" .Values.image.repository .Values.image.tag -}}
+{{- range $role := list "writer" "reader" "portal" }}
+{{- $portal := eq $role "portal" }}
+{{- $reader := eq $role "reader" }}
+{{- $writer := eq $role "writer" }}
+{{- if or (not $portal) $p.enabled }}
+{{- $name := printf "%s-%s" (include "hs.name" $) $role }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "hs.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $role }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+    app.kubernetes.io/component: {{ $role }}
+  ports:
+    - name: http
+      port: {{ ternary 8080 8686 $portal }}
+      targetPort: http
+    {{- if not $portal }}
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+    {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "hs.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $role }}
+spec:
+  {{- if $portal }}
+  replicas: 1
+  strategy:
+    type: Recreate
+  {{- else }}
+  replicas: {{ (index $.Values $role).replicas }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ $.Release.Name }}
+      app.kubernetes.io/component: {{ $role }}
+  template:
+    metadata:
+      labels:
+        {{- include "hs.labels" $ | nindent 8 }}
+        app.kubernetes.io/component: {{ $role }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $ca }}
+      volumes:
+        - name: db-ca
+          secret:
+            secretName: {{ $ca }}
+      {{- end }}
+      {{- if $writer }}
+      initContainers:
+        - name: schema
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          securityContext: {{- include "hs.security" $ | nindent 12 }}
+          args:
+            - --migrate-only
+            {{- if eq $pg.mode "internal" }}
+            - --grant-roles
+            {{- if $managed }}
+            - --restrict-reader
+            {{- end }}
+            {{- end }}
+          env:
+            {{- include "hs.database" (dict "root" $ "role" $role) | nindent 12 }}
+            {{- with $.Values.writer.bootstrapSecret }}
+            - name: HASHSERVER_ADMIN_USER
+              valueFrom:
+                secretKeyRef: {name: {{ . }}, key: admin-user}
+            - name: HASHSERVER_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: {{ . }}, key: admin-password}
+            {{- end }}
+          {{- if $ca }}
+          volumeMounts:
+            - name: db-ca
+              mountPath: /db-ca
+              readOnly: true
+          {{- end }}
+      {{- end }}
+      containers:
+        - name: {{ $role }}
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          securityContext: {{- include "hs.security" $ | nindent 12 }}
+          resources: {{- toYaml $.Values.resources | nindent 12 }}
+          {{- if $ca }}
+          volumeMounts:
+            - name: db-ca
+              mountPath: /db-ca
+              readOnly: true
+          {{- end }}
+          args:
+            - --no-migrate
+            {{- if $portal }}
+            - --portal-bind=0.0.0.0:8080
+            {{- else }}
+            - --bind=ws://0.0.0.0:8686
+            - --metrics-bind=0.0.0.0:9090
+            - --anon-perms=@none
+            {{- if $reader }}
+            - --read-only
+            {{- if $managed }}
+            - --managed-only
+            {{- end }}
+            {{- end }}
+            {{- end }}
+          env:
+            {{- include "hs.database" (dict "root" $ "role" $role) | nindent 12 }}
+            {{- if or $portal (and $reader $managed) }}
+            - name: HS_DEVICE_KEY
+              valueFrom:
+                secretKeyRef: {name: {{ $p.existingSecret }}, key: device-key}
+            - name: HS_MAX_STALENESS
+              value: {{ $.Values.reader.maxStaleness | quote }}
+            {{- end }}
+            {{- if $portal }}
+            {{- range $env, $key := dict "HS_OIDC_SECRET" "oidc-secret" "HS_GRAPH_SECRET" "graph-secret" }}
+            - name: {{ $env }}
+              valueFrom:
+                secretKeyRef: {name: {{ $p.existingSecret }}, key: {{ $key }}}
+            {{- end }}
+            {{- range $env, $v := dict "HS_OIDC_ISSUER" $p.issuer "HS_OIDC_CLIENT" $p.clientId "HS_SAML_ALIAS" $p.samlAlias "HS_TENANT_ID" $p.tenantId "HS_GRAPH_CLIENT" $p.graphClientId "HS_READER_GROUP" $p.readerGroupId "HS_ENTERPRISE_APP" $p.enterpriseAppId "HS_SYNC_PERIOD" $p.syncPeriod "HS_TOKEN_TTL" $p.tokenTTL "HS_PORTAL_URL" $p.publicUrl "HS_BITBAKE_ENDPOINT" $p.bitbakeEndpoint }}
+            - name: {{ $env }}
+              value: {{ required (printf "provide portal setting %s" $env) $v | quote }}
+            {{- end }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ ternary 8080 8686 $portal }}
+            {{- if not $portal }}
+            - name: metrics
+              containerPort: 9090
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              port: {{ ternary "http" "metrics" $portal }}
+              path: /ready
+            periodSeconds: 4
+          livenessProbe:
+            httpGet:
+              port: {{ ternary "http" "metrics" $portal }}
+              path: {{ ternary "/" "/live" $portal }}
+            periodSeconds: 10
+{{- end }}
+{{- end }}

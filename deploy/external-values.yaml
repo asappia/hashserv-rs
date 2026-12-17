@@ -1,0 +1,13 @@
+postgresql:
+  mode: external
+  database: hashserv
+  existingSecret: hashserv-database
+  external:
+    host: postgres.example.org
+    port: 5432
+    sslmode: verify-full
+    # Set caSecret to a Secret containing ca.crt for a private CA.
+    caSecret: ""
+    writerUser: hashserv_writer
+    readerUser: hashserv_reader
+    portalUser: hashserv_portal

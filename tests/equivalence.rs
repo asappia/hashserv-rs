@@ -48,7 +48,12 @@ fn explicit_equivalence_wins_before_first_output() {
 #[test]
 fn invalid_reports_cannot_create_mappings() {
     let mut db = Store::default();
-    for bad in ["a".repeat(63), "a".repeat(65), "A".repeat(64), "g".repeat(64)] {
+    for bad in [
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(64),
+        "g".repeat(64),
+    ] {
         assert_eq!(db.report("m", "t", "o", &bad), Err(InvalidUnihash));
         assert_eq!(db.report_equiv("m", "t", &bad), Err(InvalidUnihash));
         assert_eq!(db.report_read_only("m", "o", &bad), Err(InvalidUnihash));

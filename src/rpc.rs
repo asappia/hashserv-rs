@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: GPL-2.0-only
+use crate::{auth::User, field, valid, App, Wire};
+use anyhow::{ensure, Context, Result};
+use serde_json::{json, Value};
+use std::{
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
+
+#[derive(Default)]
+pub struct Stats {
+    n: u64,
+    total: f64,
+    max: f64,
+    mean: f64,
+    m2: f64,
+}
+impl Stats {
+    fn record(&mut self, x: f64) {
+        self.n += 1;
+        self.total += x;
+        self.max = self.max.max(x);
+        let delta = x - self.mean;
+        self.mean += delta / self.n as f64;
+        self.m2 += delta * (x - self.mean);
+    }
+    fn snapshot(&self) -> Value {
+        let sd = if self.n < 2 {
+            0.
+        } else {
+            (self.m2 / (self.n - 1) as f64).sqrt()
+        };
+        json!({"requests":{"num":self.n,"total_time":self.total,"average":self.mean,"max_time":self.max,"stdev":sd}})
+    }
+}
+fn measure(app: &App, start: Instant) {
+    app.stats
+        .lock()
+        .unwrap()
+        .record(start.elapsed().as_secs_f64());
+    app.requests.fetch_add(1, Ordering::Relaxed);
+}
+fn row(m: &str, t: &str, u: &str) -> Value {
+    json!({"method":m,"taskhash":t,"unihash":u})
+}
+async fn upstream(app: &App, op: &str, d: &Value) -> Result<Value> {
+    timeout(Duration::from_secs(15), async {
+        let mut remote = Wire::connect(&app.opt).await?;
+        remote.write(&json!({(op):d})).await?;
+        let v = remote.read().await?;
+        ensure!(v.get("invoke-error").is_none(), "upstream denied query");
+        Ok(v)
+    })
+    .await?
+}
+
+pub enum Work {
+    Fetch(Value),
+    Drain(oneshot::Sender<bool>),
+}
+pub async fn backfill(app: std::sync::Weak<App>, mut rx: mpsc::Receiver<Work>) {
+    let mut success = true;
+    while let Some(work) = rx.recv().await {
+        let Some(app) = app.upgrade() else { break };
+        match work {
+            Work::Drain(done) => {
+                let _ = done.send(success);
+                success = true;
+            }
+            Work::Fetch(v) => {
+                let result: Result<()> = async {
+                    let mut q = v.clone();
+                    q["all"] = json!(true);
+                    let full = upstream(&app, "get", &q).await?;
+                    let entry = if full.is_null() { &v } else { &full };
+                    app.db.record(entry, None, None, true).await?;
+                    Ok(())
+                }
+                .await;
+                if result.is_err() {
+                    success = false;
+                    app.errors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+async fn lookup(app: &App, op: &str, d: &Value) -> Result<Value> {
+    let m = field(d, "method")?;
+    let t = field(d, "taskhash")?;
+    let result = if op == "get-outhash" {
+        app.db
+            .full(m, field(d, "outhash")?, true, d["with_unihash"] != false)
+            .await?
+    } else if d["all"] == true {
+        app.db.full(m, t, false, true).await?
+    } else {
+        app.db
+            .get(m, t)
+            .await?
+            .map(|u| row(m, t, &u))
+            .unwrap_or_default()
+    };
+    if !result.is_null() || app.opt.upstream.is_none() {
+        return Ok(result);
+    }
+    let value = upstream(app, op, d).await?;
+    if !value.is_null() && value["unihash"].is_string() {
+        app.db.record(&value, None, None, true).await?;
+    }
+    Ok(value)
+}
+async fn dispatch(app: &App, user: &mut User, op: &str, d: &Value) -> Result<Value> {
+    let db = &app.db;
+    match op {
+        "ping" => return Ok(json!({"alive":true})),
+        "auth" => return user.authenticate(app, d).await,
+        "get-user" | "get-all-users" | "become-user" | "refresh-token" | "set-user-perms"
+        | "new-user" | "delete-user" => return user.admin(app, op, d).await,
+        "get" | "get-outhash" | "report" | "report-equiv" | "get-stats" | "backfill-wait" => {
+            user.require(app, "@read")?
+        }
+        _ => user.require(app, "@db-admin")?,
+    }
+    match op {
+        "get" | "get-outhash" => lookup(app, op, d).await,
+        "report" | "report-equiv" => {
+            let proposed = valid(d)?;
+            let (m, t) = (field(d, "method")?, field(d, "taskhash")?);
+            let u = if op == "report-equiv" {
+                user.require(app, "@report")?;
+                db.record(&row(m, t, proposed), None, None, false).await?
+            } else {
+                let o = field(d, "outhash")?;
+                if app.opt.read_only || !user.can(app, "@report") {
+                    lookup(
+                        app,
+                        "get-outhash",
+                        &json!({"method":m,"taskhash":t,"outhash":o}),
+                    )
+                    .await?["unihash"]
+                        .as_str()
+                        .unwrap_or(proposed)
+                        .to_owned()
+                } else {
+                    let prior = if app.opt.upstream.is_some()
+                        && db.full(m, o, true, true).await?.is_null()
+                    {
+                        upstream(
+                            app,
+                            "get-outhash",
+                            &json!({"method":m,"taskhash":t,"outhash":o}),
+                        )
+                        .await?
+                    } else {
+                        Value::Null
+                    };
+                    if !prior.is_null() {
+                        valid(&prior)?;
+                    }
+                    db.record(d, user.name.as_deref(), prior["unihash"].as_str(), false)
+                        .await?
+                }
+            };
+            Ok(row(m, t, &u))
+        }
+        "get-stats" | "reset-stats" => {
+            let mut stats = app.stats.lock().unwrap();
+            let result = stats.snapshot();
+            if op == "reset-stats" {
+                *stats = Stats::default();
+            }
+            Ok(result)
+        }
+        "backfill-wait" => {
+            let tasks = app.queue.max_capacity() - app.queue.capacity();
+            let (tx, rx) = oneshot::channel();
+            app.queue.send(Work::Drain(tx)).await?;
+            ensure!(rx.await?, "upstream backfill failed");
+            Ok(json!({"tasks":tasks}))
+        }
+        _ => db.maintenance(op, d).await,
+    }
+}
+fn split(line: &str) -> Result<(&str, &str)> {
+    let mut fields = line.split_whitespace();
+    let m = fields.next().context("missing method")?;
+    let t = fields.next().context("missing taskhash")?;
+    ensure!(fields.next().is_none(), "invalid query");
+    Ok((m, t))
+}
+async fn stream(app: &App, user: &User, w: &mut Wire, op: &str) -> Result<()> {
+    user.require(
+        app,
+        if op == "gc-mark-stream" {
+            "@db-admin"
+        } else {
+            "@read"
+        },
+    )?;
+    w.write(&json!("ok")).await?;
+    let remote = op != "gc-mark-stream" && app.opt.upstream.is_some();
+    loop {
+        let mut batch = vec![];
+        let mut end = false;
+        let mut line = w.recv().await?;
+        let start = Instant::now();
+        loop {
+            if line == "END" || line.is_empty() {
+                end = true;
+                break;
+            }
+            ensure!(line.len() <= 65536, "query too large");
+            batch.push(line);
+            if !remote || batch.len() >= 128 {
+                break;
+            }
+            match timeout(Duration::from_millis(1), w.recv()).await {
+                Err(_) => break,
+                Ok(v) => line = v?,
+            }
+        }
+        user.check(app).await?;
+        let mut results = vec![];
+        for s in &batch {
+            results.push(match op {
+                "gc-mark-stream" => Some(
+                    app.db
+                        .maintenance("gc-mark", &serde_json::from_str(s)?)
+                        .await?
+                        .to_string(),
+                ),
+                "exists-stream" => app.db.exists(s).await?.then(|| "true".to_string()),
+                _ => {
+                    let (m, t) = split(s)?;
+                    app.db.get(m, t).await?
+                }
+            });
+        }
+        if remote && results.iter().any(Option::is_none) {
+            timeout(Duration::from_secs(30), async {
+                let mut up = Wire::connect(&app.opt).await?;
+                up.write(&json!({(op):null})).await?;
+                ensure!(up.read().await? == "ok", "upstream refused stream");
+                for (s, r) in batch.iter().zip(&results) {
+                    if r.is_none() {
+                        up.send(s).await?;
+                    }
+                }
+                up.send("END").await?;
+                for (s, r) in batch.iter().zip(&mut results) {
+                    if r.is_some() {
+                        continue;
+                    }
+                    let value = up.recv().await?;
+                    if op == "get-stream" && !value.is_empty() {
+                        let (m, t) = split(s)?;
+                        let data = row(m, t, &value);
+                        valid(&data)?;
+                        app.queue.send(Work::Fetch(data)).await?;
+                    }
+                    *r = Some(value);
+                }
+                ensure!(up.recv().await? == "ok", "upstream stream failed");
+                Ok::<(), anyhow::Error>(())
+            })
+            .await??;
+        }
+        for r in results {
+            let miss = if op == "exists-stream" { "false" } else { "" };
+            w.send(r.as_deref().unwrap_or(miss)).await?;
+            measure(app, start);
+        }
+        if end {
+            return w.send("ok").await;
+        }
+    }
+}
+async fn watch(app: &App, user: &User) -> Result<()> {
+    if !app.opt.managed_only || user.name.is_none() {
+        std::future::pending::<()>().await;
+    }
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        user.check(app).await?;
+    }
+}
+pub async fn run(app: &App, w: &mut Wire) -> Result<()> {
+    let mut user = User::default();
+    loop {
+        let msg = tokio::select! {
+            r=watch(app,&user)=>return r,
+            r=timeout(Duration::from_secs(1800),w.read())=>r??
+        };
+        let obj = msg.as_object().context("request must be an object")?;
+        ensure!(obj.len() == 1, "invalid request");
+        let (op, d) = obj.iter().next().unwrap();
+        match op.as_str() {
+            "ping"
+            | "auth"
+            | "get"
+            | "get-outhash"
+            | "get-stream"
+            | "exists-stream"
+            | "get-stats"
+            | "get-db-usage"
+            | "get-db-query-columns"
+            | "report"
+            | "get-user"
+            | "get-all-users"
+            | "become-user" => (),
+            "report-equiv" | "reset-stats" | "backfill-wait" | "remove" | "gc-mark"
+            | "gc-mark-stream" | "gc-sweep" | "gc-status" | "clean-unused" | "refresh-token"
+            | "set-user-perms" | "new-user" | "delete-user"
+                if !app.opt.read_only =>
+            {
+                ()
+            }
+            _ => anyhow::bail!("unrecognized command"),
+        }
+        let start = Instant::now();
+        let res = if op.ends_with("-stream") {
+            tokio::select! {
+                r=watch(app,&user)=>return r,
+                r=stream(app,&user,w,op)=>r.map(|_|None)
+            }
+        } else {
+            user.check(app).await?;
+            let r = dispatch(app, &mut user, op, d).await;
+            measure(app, start);
+            r.map(Some)
+        };
+        match res {
+            Ok(Some(v)) => w.write(&v).await?,
+            Ok(None) => (),
+            Err(e) => {
+                app.errors.fetch_add(1, Ordering::Relaxed);
+                if op.ends_with("-stream") && !e.to_string().contains("not allowed") {
+                    return Err(e);
+                }
+                let message = if e.is::<sqlx::Error>() {
+                    "storage error".into()
+                } else {
+                    e.to_string()
+                };
+                w.write(&json!({"invoke-error":{"message":message}}))
+                    .await?;
+                return Err(e);
+            }
+        }
+    }
+}

@@ -1,0 +1,109 @@
+{{- $pg := .Values.postgresql -}}
+{{- $name := printf "%s-postgres" (include "hs.name" .) -}}
+{{- if not (has $pg.mode (list "internal" "external")) }}{{ fail "postgresql.mode must be internal or external" }}{{ end -}}
+{{- if not (regexMatch "^[a-zA-Z_][a-zA-Z0-9_]*$" $pg.database) }}{{ fail "invalid database name" }}{{ end -}}
+{{- if eq $pg.mode "internal" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels: {{- include "hs.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  ports:
+    - name: postgres
+      port: 5432
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: postgres
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+data:
+  roles.sql: |
+    \set ON_ERROR_STOP on
+    \getenv writer WRITER_PASSWORD
+    \getenv reader READER_PASSWORD
+    \getenv portal PORTAL_PASSWORD
+    CREATE ROLE hashserv_writer LOGIN PASSWORD :'writer';
+    CREATE ROLE hashserv_reader LOGIN PASSWORD :'reader';
+    CREATE ROLE hashserv_portal LOGIN PASSWORD :'portal';
+    GRANT CREATE ON SCHEMA public TO hashserv_writer;
+    ALTER ROLE hashserv_reader SET default_transaction_read_only = on;
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels: {{- include "hs.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: postgres
+  template:
+    metadata:
+      labels:
+        {{- include "hs.labels" . | nindent 8 }}
+        app.kubernetes.io/component: postgres
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        fsGroup: 70
+        runAsUser: 70
+        runAsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: {{ $pg.internal.image | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources: {{- toYaml $pg.internal.resources | nindent 12 }}
+          ports:
+            - containerPort: 5432
+              name: postgres
+          env:
+            - name: POSTGRES_DB
+              value: {{ $pg.database | quote }}
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+            {{- range $role := list "postgres" "writer" "reader" "portal" }}
+            - name: {{ upper $role }}_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $pg.existingSecret }}
+                  key: {{ $role }}-password
+            {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+          readinessProbe:
+            exec:
+              command: ["pg_isready","-h","127.0.0.1","-U","postgres","-d",{{ $pg.database | quote }}]
+            periodSeconds: 3
+      volumes:
+        - name: init
+          configMap:
+            name: {{ $name }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if $pg.internal.storageClass }}
+        storageClassName: {{ $pg.internal.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $pg.internal.size }}
+{{- end }}

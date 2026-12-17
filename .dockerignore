@@ -1,0 +1,10 @@
+**
+!target/
+target/*
+!target/release/
+!target/debug/
+target/release/*
+target/debug/*
+!target/release/hashserv-rs
+!target/debug/hashserv-rs
+!LICENSE

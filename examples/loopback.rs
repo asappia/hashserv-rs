@@ -31,7 +31,12 @@ fn main() -> io::Result<()> {
     let read_only = match std::env::args().nth(1).as_deref() {
         None => true,
         Some("--writer") => false,
-        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected --writer or no argument")),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected --writer or no argument",
+            ))
+        }
     };
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     println!("{}", listener.local_addr()?);
@@ -65,7 +70,10 @@ fn main() -> io::Result<()> {
     let mut db = Store::default();
     while let Some(raw) = line(&mut input)? {
         let value: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
-        let fields = value.as_object().filter(|m| m.len() == 1).ok_or_else(invalid)?;
+        let fields = value
+            .as_object()
+            .filter(|m| m.len() == 1)
+            .ok_or_else(invalid)?;
         let (name, data) = fields.iter().next().ok_or_else(invalid)?;
         let field = |key: &str| data.get(key).and_then(Value::as_str).ok_or_else(invalid);
         let reply = match name.as_str() {

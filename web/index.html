@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BitBake credentials · hashserv-rs</title>
+<link rel="stylesheet" href="/main.css"><script defer src="/app.js"></script>
+</head><body>
+<header><strong><span>#</span> hashserv-rs</strong><button id="logout" hidden>Sign out</button></header>
+<main>
+<p class="eyebrow">BITBAKE &nbsp; / &nbsp; DEVELOPER ACCESS</p>
+<h1>Build credentials</h1>
+<section id="welcome" hidden>
+<p>Sign in with your organization to create a read-only credential for each build machine.</p>
+<a class="primary" href="/login">Sign in with SAML &nbsp; →</a>
+</section>
+<section id="account" hidden>
+<p>Use one credential per device. Access is read-only. <span id="lifetime"></span></p>
+<form id="create"><label for="label">Device name</label>
+<div><input id="label" required maxlength="80" placeholder="e.g. build-laptop"><button class="primary">Create credential</button></div></form>
+<section id="once" hidden><h2>Save this password now</h2>
+<p>Add the first line to <code>~/.netrc</code> and run <code>chmod 600 ~/.netrc</code>. The password is shown once and hidden after 3 minutes.</p>
+<pre id="secret"></pre><button id="copy">Copy .netrc line</button><p>Add this line to <code>conf/local.conf</code>.</p><pre id="config"></pre>
+<button id="hide">I’ve saved it</button></section>
+<div class="row"><h2>Active devices</h2><button id="all" class="danger">Revoke all</button></div>
+<div id="devices"></div>
+</section>
+<p id="error" role="alert"></p>
+</main></body></html>

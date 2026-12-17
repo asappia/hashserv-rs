@@ -1,0 +1,19 @@
+# Test inventory
+
+The workflow in [.github/workflows/ci.yml](../.github/workflows/ci.yml) is the executable test plan. Use only disposable databases. The database tests create users, update grants, delete mappings and run garbage collection. TEST_POSTGRES must name a fresh test database.
+
+| Test | What it checks |
+|---|---|
+| cargo test --locked --all-targets | Rust reference hash selection, validation and device verifier separation |
+| [upstream.py](upstream.py) | 155 upstream test instances across TCP, Unix, long socket paths, WS and bitbake-hashclient. Covers the 400-request latency proxy, upstream restart and loss, stream ordering, auth and GC |
+| [build.py](build.py) | Three BitBake runqueue cases with the original TestEquivHash signature handler, local sample recipes, forced rebuilds and setscene. Requires actual rows in the Rust database |
+| [protocol.py](protocol.py) | IPv4, IPv6, optional response headers, invalid greeting, chunk boundaries, Unicode metadata, repeated mode transitions and stats |
+| [integration.py](integration.py) | SQLite schema upgrade and Python/Rust/Python handover. SQLite and PostgreSQL restarts, two-writer races, independent read-only service, rotation and timed 2,048-query batches |
+| [portal.py](portal.py) | Browser login API with a local RSA signing key and HTTP fixtures for OIDC and Graph. Incorrect nonce, tenant, issuer, audience, IdP, signature, expiration, replay, CSRF and stale directory data. Two readers, WSS, native writer isolation and persistent revocation |
+| [responsive.py](responsive.py) | Chrome renders the shipped assets at 320, 390, 768 and 1440 CSS pixels with synthetic device data. Create, copy, dismiss, rotate, revoke, wrapping and minimum control height are checked. Screenshots are uploaded as an artifact |
+| [helm.sh](helm.sh), [render.py](render.py), [cluster.py](cluster.py) | Strict lint, rejected invalid mode configuration, rendered TLS and portal settings, real installation on kind, one persistent database shared by two releases and authenticated reads through both |
+| [compat](../compat/) | Original BitBake client, native .netrc and certificate-verified WSS gateway tests with pinned 2.20.0 and 2.8.1 checkouts |
+
+The upstream launcher redirects start and stop operations to Rust processes, supplies the missing bb import and binds the stress helper to the upstream client factory. The Python multiprocessing pre-start hook has no Rust analogue. The 100-thread stress test runs on TCP only. The CLI stress case is independent. The runqueue adapter changes BB_HASHSERVE to the disposable Rust listener and sets network flags only on synthetic fixture tasks so they can contact the server on hosted runners. It keeps the upstream task-list assertions.
+
+CI uses real clients, sockets, database engines and Kubernetes. The mocked identity services check the application boundary after SAML brokering. Before a production change, use the real broker, tenant, certificates and group policy, and run clean and incremental builds of the actual Yocto image. Benchmark against representative traffic and test backup restore with a production-sized copy. [Acceptance.md](../compat/Acceptance.md) is the broader staging checklist.
