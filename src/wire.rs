@@ -229,7 +229,10 @@ impl Wire {
 
     async fn transmit(&mut self, s: &str) -> Result<()> {
         match &mut self.0 {
-            Transport::Lines(lines) => lines.send(s.to_owned()).await?,
+            Transport::Lines(lines) => {
+                ensure!(!s.contains(['\r', '\n']), "invalid line delimiter");
+                lines.send(s.to_owned()).await?;
+            }
             Transport::Web(ws) if s.len() > 32768 => {
                 // One logical text message. Keep tungstenite's per-connection
                 // write buffer small even after many different large lookups.

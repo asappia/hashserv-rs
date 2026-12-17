@@ -80,7 +80,7 @@ Create a namespace named `hashserv`. Provision these opaque Secrets using your s
 | Secret | Keys | Use |
 |---|---|---|
 | hashserv-database | writer-password, reader-password, portal-password, postgres-password | Internal PostgreSQL initializes all four identities once. External mode needs only the passwords corresponding to enabled components |
-| hashserv-bootstrap | admin-user, admin-password | Optional one-time creation or reset of the native administrator. Use a random high-entropy password |
+| hashserv-bootstrap | admin-user, admin-password | Optional one-time creation of the first native administrator on a fresh database. Use a random high-entropy password |
 | hashserv-identity | device-key, oidc-secret, access-token | Required for the portal. A managed or mixed server needs only device-key |
 | hashserv-tls | tls.crt, tls.key | Ingress certificate for both public DNS names |
 | Custom database CA | ca.crt | Optional external PostgreSQL CA bundle |
@@ -99,7 +99,7 @@ helm upgrade --install hs charts/hashserv-rs -n hashserv \
   --set writer.bootstrapSecret=hashserv-bootstrap --wait --timeout 5m
 ```
 
-The initial writer init container migrates the database and grants table access. PostgreSQL 16 runs as one StatefulSet replica with a 10 GiB PVC by default. The cluster needs dynamic provisioning or a matching persistent volume. Configure `postgresql.internal.storageClass` and `size` before first install. There is no automatic failover or backup. The database role passwords are applied only to an empty volume. For rotation, first coordinate an ALTER ROLE change with the database administrator, update the Secret and restart the clients. Keep a tested off-cluster backup. The PVC survives an uninstall.
+The writer init container only migrates the database and grants table access. The first-install Helm Job provisions the initial administrator once; subsequent pod replacements and upgrades never receive the bootstrap Secret. Immediately after successful provisioning, clear the bootstrap reference in your values and delete the bootstrap Secret (`kubectl -n hashserv delete secret hashserv-bootstrap`). On upgrade from older releases, remove all bootstrap references, delete retained Secrets and rotate any previously retained administrator credential. Existing databases are not eligible for automatic bootstrap even if all native accounts were deleted. PostgreSQL 16 runs as one StatefulSet replica with a 10 GiB PVC by default. The cluster needs dynamic provisioning or a matching persistent volume. Configure `postgresql.internal.storageClass` and `size` before first install. There is no automatic failover or backup. The database role passwords are applied only to an empty volume. For rotation, first coordinate an ALTER ROLE change with the database administrator, update the Secret and restart the clients. Keep a tested off-cluster backup. The PVC survives an uninstall.
 
 ## External PostgreSQL
 
@@ -117,7 +117,7 @@ helm upgrade --install hs charts/hashserv-rs -n hashserv \
   --set-string writer.bootstrapSecret="" --wait --timeout 5m
 ```
 
-For a fresh database only, supply the optional hashserv-bootstrap Secret through `writer.bootstrapSecret` during initial provisioning. Use libpq environment settings or a service definition for psql. The Rust process reads HASHSERVER_DB and optional HASHSERVER_DB_USERNAME and HASHSERVER_DB_PASSWORD. External mode can use a separate database cluster or a database managed by another release. Switching modes changes the connection destination. It does not copy existing data.
+For a fresh database only, supply the optional hashserv-bootstrap Secret through `writer.bootstrapSecret` on the first Helm install, or explicitly run `hashserv-rs --bootstrap-only` with the writer database connection and administrator credentials in the environment. Bootstrap is not an account recovery or reset operation. A database initialized by a previous release is not eligible; use a separately authorized database administration recovery procedure if no native administrator remains. Use libpq environment settings or a service definition for psql. The Rust process reads HASHSERVER_DB and optional HASHSERVER_DB_USERNAME and HASHSERVER_DB_PASSWORD. External mode can use a separate database cluster or a database managed by another release. Switching modes changes the connection destination. It does not copy existing data.
 
 ## Personal publishing example
 

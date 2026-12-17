@@ -135,14 +135,6 @@ spec:
             {{- end }}
           env:
             {{- include "hs.database" (dict "root" $ "role" $role) | nindent 12 }}
-            {{- with $config.bootstrapSecret }}
-            - name: HASHSERVER_ADMIN_USER
-              valueFrom:
-                secretKeyRef: {name: {{ . }}, key: admin-user}
-            - name: HASHSERVER_ADMIN_PASSWORD
-              valueFrom:
-                secretKeyRef: {name: {{ . }}, key: admin-password}
-            {{- end }}
           {{- if $ca }}
           volumeMounts:
             - name: db-ca
@@ -269,6 +261,52 @@ spec:
               command: ["/usr/local/bin/hashserv-rs", "--probe", "live"]
             timeoutSeconds: 3
             periodSeconds: 10
+{{- if and $writer $config.bootstrapSecret $.Release.IsInstall }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name | trunc 53 | trimSuffix "-" }}-bootstrap
+  annotations:
+    helm.sh/hook: post-install
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 8
+  ttlSecondsAfterFinished: 300
+  template:
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $ca }}
+      volumes:
+        - name: db-ca
+          secret:
+            secretName: {{ $ca }}
+      {{- end }}
+      containers:
+        - name: bootstrap
+          image: {{ $image | quote }}
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          securityContext: {{- include "hs.security" $ | nindent 12 }}
+          args: ["--bootstrap-only"]
+          env:
+            {{- include "hs.database" (dict "root" $ "role" "writer") | nindent 12 }}
+            - name: HASHSERVER_ADMIN_USER
+              valueFrom:
+                secretKeyRef: {name: {{ $config.bootstrapSecret | quote }}, key: admin-user}
+            - name: HASHSERVER_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: {{ $config.bootstrapSecret | quote }}, key: admin-password}
+          {{- if $ca }}
+          volumeMounts:
+            - name: db-ca
+              mountPath: /db-ca
+              readOnly: true
+          {{- end }}
+{{- end }}
 {{- end }}
 
 {{- if and (not $writes) (eq $pg.mode "internal") }}
