@@ -45,11 +45,13 @@ jobs:
         run: |
           python3 -m venv .venv
           source .venv/bin/activate
-          pip install websockets==15.0.1
+          pip install websockets==15.0.1 requests "PyJWT[crypto]>=2.10,<3" pyyaml
           echo "PYTHONPATH=$PWD/upstream/lib" >> "$GITHUB_ENV"
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: Shared databases, migration, rollback and concurrent writers
         run: python3 tests/integration.py
+      - name: Portal login, WSS, Graph revocation and token isolation
+        run: python3 tests/portal.py
       - name: Compare clients and test WSS
         if: success() || failure()
         run: |
