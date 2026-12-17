@@ -282,6 +282,9 @@ impl Db {
             Some((user, age)) => user.check_write(&mut tx, self.pg, age).await?,
             None => "upstream".to_string(),
         };
+        self.quota
+            .preflight(&mut tx, &principal, d, cache, sizes)
+            .await?;
         let mut output = None;
         let mut winner = fallback.unwrap_or(proposed).to_owned();
         let mut insert = true;

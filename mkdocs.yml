@@ -50,6 +50,7 @@ nav:
       - Personal tokens: tokens.md
   - Operate a server:
       - Publishing permissions: roles.md
+      - Security and upgrades: security.md
       - Helm and PostgreSQL: deploy/index.md
       - SSO and revocation: deploy/identity.md
   - Reference:

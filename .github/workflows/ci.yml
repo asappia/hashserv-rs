@@ -67,12 +67,7 @@ jobs:
           key: cargo-linux-${{ hashFiles('Cargo.lock') }}-v2
           restore-keys: cargo-linux-
       - name: Check Rust formatting
-        run: |
-          cargo fmt --all -- --check || {
-            cargo fmt --all
-            git diff --no-color -- src tests examples
-            exit 1
-          }
+        run: cargo fmt --all -- --check
       - name: Run Rust unit and integration tests
         run: cargo test --locked --workspace --all-targets --all-features
       - name: Run Clippy and reject warnings

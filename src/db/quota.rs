@@ -5,6 +5,7 @@
 use super::{Tx, O};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
+use sqlx::Row;
 use sha2::{Digest, Sha256};
 
 #[derive(Clone)]
@@ -63,6 +64,65 @@ impl Quota {
         let mapping = 512 + 2 * pair;
         let output = 512 + size + pair + keys("method") + 2 * keys("outhash");
         Ok((mapping as i64, output as i64))
+    }
+
+    /// Reject over-budget growth before writing large values or consuming IDs.
+    /// Duplicate reports near the limit pay only for genuinely new rows.
+    pub async fn preflight(
+        &self,
+        tx: &mut Tx<'_>,
+        writer: &str,
+        data: &Value,
+        cache: bool,
+        sizes: (i64, i64),
+    ) -> Result<()> {
+        let key = format!("{:x}", Sha256::digest(writer.as_bytes()));
+        let sql = "SELECT principal,cost,records FROM hs_usage WHERE principal IN ($1,'total')";
+        let mut bytes = self.bytes.min(self.total_bytes);
+        let mut rows = self.rows.min(self.total_rows);
+        for usage in sqlx::query(sql).bind(key).fetch_all(&mut **tx).await? {
+            let (b, r) = if usage.try_get::<String, _>("principal")? == "total" {
+                (self.total_bytes, self.total_rows)
+            } else {
+                (self.bytes, self.rows)
+            };
+            bytes = bytes.min(b - usage.try_get::<i64, _>("cost")?);
+            rows = rows.min(r - usage.try_get::<i64, _>("records")?);
+        }
+        let output = data["outhash"].as_str();
+        if rows >= 2 && bytes >= sizes.0 + sizes.1 {
+            return Ok(());
+        }
+        let m = data["method"].as_str();
+        let t = data["taskhash"].as_str();
+        if let Some(o) = output {
+            let sql = "SELECT 1 FROM outhashes_v2 WHERE method=$1 AND taskhash=$2 AND outhash=$3";
+            let exists = sqlx::query(sql)
+                .bind(m)
+                .bind(t)
+                .bind(o)
+                .fetch_optional(&mut **tx)
+                .await?
+                .is_some();
+            if exists && !cache {
+                return Ok(());
+            }
+            if !exists {
+                ensure!(rows >= 1 && bytes >= sizes.1, "storage quota exceeded");
+                rows -= 1;
+                bytes -= sizes.1;
+            }
+        }
+        if rows < 1 || bytes < sizes.0 {
+            let sql = "SELECT 1 FROM unihashes_v3 WHERE method=$1 AND taskhash=$2";
+            let existing = sqlx::query(sql)
+                .bind(m)
+                .bind(t)
+                .fetch_optional(&mut **tx)
+                .await?;
+            ensure!(existing.is_some(), "storage quota exceeded");
+        }
+        Ok(())
     }
 
     pub async fn charge(

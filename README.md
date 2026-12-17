@@ -53,6 +53,10 @@ Use `--help` for supported flags. The upstream-compatible environment includes `
 
 Bind a Unix socket, a TCP endpoint, `ws://` or `wss://`. Native WSS takes `--tls-cert chain.pem --tls-key key.pem`. Plain TCP and WS transmit credentials in cleartext. Use TLS or an isolated encrypted network. A read-write instance can fetch missing results from `--upstream`, including a WSS endpoint authenticated with `HASHSERVER_UPSTREAM_USER` and `HASHSERVER_UPSTREAM_TOKEN`. Streaming misses are forwarded in order. A bounded worker backfills metadata. The reader never backfills.
 
+## Upgrading to 1.0.1
+
+Read the [resource limits and migration notes](docs/guide/security.md) before switching writers. The release introduces two accounting tables, per-process login and receive limits, and configurable quotas shared by all writers. The BitBake service still accepts OEHASHEQUIV 1.1 with the existing client credentials.
+
 ## Verification and compatibility limits
 
 The [CI workflow](.github/workflows/ci.yml) checks formatting, runs Rust tests and rejects Clippy warnings. A separate job reports [unit coverage](tests/README.md#rust-checks-and-unit-coverage) and fails below 80% line coverage. The workflow pins both BitBake checkouts. See the [test inventory](tests/README.md) for tests, skipped cases and deployment checks. The original in-memory library and loopback example are fixtures. The binary runs the persistent service.
