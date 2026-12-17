@@ -21,12 +21,45 @@ jobs:
           name: responsive-screenshots
           path: target/screenshots/
           retention-days: 7
-  test:
+  rust:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-linux-${{ hashFiles('Cargo.lock') }}-v2
+          restore-keys: cargo-linux-
+      - name: Check and compile
+        run: |
+          cargo fmt --all -- --check
+          cargo test --locked --quiet --all-targets
+          cargo build --locked --quiet --bins --example loopback
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: test-executables
+          path: |
+            target/debug/hashserv-rs
+            target/debug/examples/loopback
+          retention-days: 1
+          if-no-files-found: error
+
+  integration:
+    needs: rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [runqueue, clients, upstream, database, helm]
     services:
       postgres:
-        image: postgres:16-alpine
+        image: ${{ matrix.suite == 'database' && 'postgres:16-alpine' || '' }}
         env:
           POSTGRES_PASSWORD: integration
           POSTGRES_DB: hashserv
@@ -41,18 +74,11 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          path: |
-            ~/.cargo/registry
-            target
-          key: cargo-linux-${{ hashFiles('Cargo.toml') }}-v1
-      - name: Check and compile
-        run: |
-          cargo fmt --all
-          git diff -- src examples | gzip | base64 -w 500 | sed 's/^/FORMAT /'
-          cargo test --locked --quiet --all-targets
-          cargo build --locked --quiet --bins
+          name: test-executables
+          path: target/debug
+      - run: chmod +x target/debug/hashserv-rs target/debug/examples/loopback
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           repository: openembedded/bitbake
@@ -60,6 +86,7 @@ jobs:
           path: upstream
           persist-credentials: false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        if: matrix.suite == 'clients'
         with:
           repository: openembedded/bitbake
           ref: 6b443060ee96a62efb94723c97f22b51c9b20507
@@ -73,41 +100,43 @@ jobs:
           echo "PYTHONPATH=$PWD/upstream/lib" >> "$GITHUB_ENV"
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: BitBake runqueue builds and setscene
-        if: success() || failure()
+        if: matrix.suite == 'runqueue'
         run: |
           export LANG=en_US.UTF-8
           export LC_ALL=en_US.UTF-8
           timeout 180 python3 tests/build.py
       - name: Shared databases, migration, rollback and concurrent writers
+        if: matrix.suite == 'database'
         run: python3 tests/integration.py
       - name: Portal login, WSS, Graph revocation and token isolation
+        if: matrix.suite == 'database'
         run: python3 tests/portal.py
       - name: Compare clients and test WSS
-        if: success() || failure()
+        if: matrix.suite == 'clients'
         run: |
-          cargo build --quiet --example loopback
           python3 tests/client_smoke.py
           python3 tests/client_smoke.py --binary target/debug/examples/loopback
 
           python3 compat/probe.py --server target/debug/hashserv-rs --expect-open denied
           python3 compat/check_wss.py --server target/debug/hashserv-rs
       - name: Header and frame boundaries, IPv6 and UTF-8
-        if: success() || failure()
+        if: matrix.suite == 'clients'
         run: python3 tests/protocol.py
       - name: BitBake 2.8.1 user credentials
-        if: success() || failure()
+        if: matrix.suite == 'clients'
         run: |
           export PYTHONPATH="$PWD/legacy/lib"
           python3 compat/probe.py --server target/debug/hashserv-rs --expect-open denied
           python3 compat/check_wss.py --server target/debug/hashserv-rs
       - name: Helm with internal and external PostgreSQL on kind
-        if: success() || failure()
+        if: matrix.suite == 'helm'
         run: bash tests/helm.sh
       - name: Run BitBake test cases on Rust processes
-        if: success() || failure()
+        if: matrix.suite == 'upstream'
         run: python3 tests/upstream.py
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: matrix.suite == 'helm'
         with:
           name: helm-chart
           path: target/hashserv-rs-*.tgz
