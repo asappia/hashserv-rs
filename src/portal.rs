@@ -132,10 +132,7 @@ impl Portal {
             .context("unknown session")?;
         ensure!(session.expires > now(), "expired");
         if csrf {
-            ensure!(
-                valid_csrf(h, &session),
-                "CSRF check failed"
-            );
+            ensure!(valid_csrf(h, &session), "CSRF check failed");
         }
         let grant = sqlx::query(
             "SELECT 1 FROM hs_grants WHERE subject=$1 AND epoch=$2 AND active=1 AND checked>=$3",
@@ -416,7 +413,8 @@ async fn set_role(
     Ok(Json(json!({"ok":true})))
 }
 async fn stats(State(p): State<Shared>, h: HeaderMap) -> Result<Json<Value>, StatusCode> {
-    let s = p.session(&h, false)
+    let s = p
+        .session(&h, false)
         .await
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
     if p.private_stats && !p.admin(&s) {
@@ -474,7 +472,8 @@ async fn login(
 ) -> Result<Response, StatusCode> {
     let mut peer = addr.ip().to_canonical();
     if p.trusted_proxies.contains(&peer) {
-        peer = h.get("x-real-ip")
+        peer = h
+            .get("x-real-ip")
             .and_then(|x| x.to_str().ok())
             .and_then(|x| x.parse().ok())
             .ok_or(StatusCode::BAD_REQUEST)?;
@@ -483,9 +482,13 @@ async fn login(
     if !logins.admit(crate::limits::source(peer), now()) {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-    let (challenge, url) = p.id.begin().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (challenge, url) =
+        p.id.begin()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let id = random();
-    logins.pending.insert(id.clone(), (crate::limits::source(peer), challenge));
+    logins
+        .pending
+        .insert(id.clone(), (crate::limits::source(peer), challenge));
     Ok((
         [("set-cookie", set_cookie("__Host-hs-login", &id, 300))],
         Redirect::to(&url),
@@ -504,7 +507,13 @@ async fn callback(
 ) -> Result<Response, StatusCode> {
     let deny = StatusCode::FORBIDDEN;
     let key = cookie(&h, "__Host-hs-login").ok_or(deny)?;
-    let (_, c) = p.challenges.lock().unwrap().pending.remove(key).ok_or(deny)?;
+    let (_, c) = p
+        .challenges
+        .lock()
+        .unwrap()
+        .pending
+        .remove(key)
+        .ok_or(deny)?;
     if c.expires <= now() || !eq(&c.state, &q.state) {
         return Err(deny);
     }
@@ -577,10 +586,7 @@ fn valid_csrf(h: &HeaderMap, session: &Session) -> bool {
 async fn logout(State(p): State<Shared>, h: HeaderMap) -> Result<Response, StatusCode> {
     let id = cookie(&h, "__Host-hs").ok_or(StatusCode::UNAUTHORIZED)?;
     let mut sessions = p.sessions.lock().unwrap();
-    if sessions
-        .get(id)
-        .is_some_and(|s| valid_csrf(&h, s))
-    {
+    if sessions.get(id).is_some_and(|s| valid_csrf(&h, s)) {
         sessions.remove(id);
         return Ok((
             [("set-cookie", set_cookie("__Host-hs", "", 0))],
@@ -666,9 +672,12 @@ pub async fn serve(db: Db, addr: &str, age: i64, private_stats: bool) -> Result<
     let routes = routes(p);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!("{}", listener.local_addr()?);
-    axum::serve(listener, routes.into_make_service_with_connect_info::<SocketAddr>())
-        .with_graceful_shutdown(crate::shutdown())
-        .await?;
+    axum::serve(
+        listener,
+        routes.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(crate::shutdown())
+    .await?;
     Ok(())
 }
 
