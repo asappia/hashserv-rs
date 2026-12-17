@@ -1,4 +1,11 @@
+// SPDX-FileCopyrightText: 2026 Alessandro Sappia
 // SPDX-License-Identifier: GPL-2.0-only
+//! Dispatch OEHASHEQUIV requests and preserve the order of streaming replies.
+//!
+//! The stream handler sends only misses to the upstream. A bounded worker
+//! fetches full records asynchronously. A drain reports any failures since
+//! the previous drain.
+
 use crate::{auth::User, field, valid, App, Wire};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -11,6 +18,7 @@ use tokio::{
     time::timeout,
 };
 
+/// Online request timings with sample standard deviation.
 #[derive(Default)]
 pub struct Stats {
     n: u64,
@@ -58,10 +66,12 @@ async fn upstream(app: &App, op: &str, d: &Value) -> Result<Value> {
     .await?
 }
 
+/// Ordered work items for asynchronous upstream caching.
 pub enum Work {
     Fetch(Value),
     Drain(oneshot::Sender<bool>),
 }
+/// Fetch full records and signal waiting clients when earlier requests have drained.
 pub async fn backfill(app: std::sync::Weak<App>, mut rx: mpsc::Receiver<Work>) {
     let mut success = true;
     while let Some(work) = rx.recv().await {
@@ -300,6 +310,7 @@ async fn watch(app: &App, user: &User) -> Result<()> {
         user.check(app).await?;
     }
 }
+/// Serve one authenticated or anonymous connection after the protocol greeting.
 pub async fn run(app: &App, w: &mut Wire) -> Result<()> {
     let mut user = User::default();
     loop {

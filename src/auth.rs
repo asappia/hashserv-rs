@@ -1,4 +1,11 @@
+// SPDX-FileCopyrightText: 2026 Alessandro Sappia
 // SPDX-License-Identifier: GPL-2.0-only
+//! Native accounts and personal device credentials.
+//!
+//! A connection starts with the anonymous permissions. A login replaces its
+//! identity. A managed writer must pass both the endpoint policy and a fresh
+//! transactional check of its device, grant, scope and Publisher role.
+
 use crate::{field, App};
 use anyhow::{ensure, Result};
 use base64::{
@@ -15,6 +22,7 @@ use std::time::Duration;
 use subtle::ConstantTimeEq;
 
 const ALL: &[&str] = &["@all", "@db-admin", "@read", "@report", "@user-admin"];
+/// Generate 48 random bytes encoded as unpadded URL-safe Base64.
 pub fn random() -> String {
     let mut b = [0u8; 48];
     OsRng.fill_bytes(&mut b);
@@ -33,6 +41,7 @@ fn hash(salt: &str, secret: &str) -> String {
 fn native_hash(secret: &str) -> String {
     hash(&format!("{:016x}", OsRng.next_u64()), secret)
 }
+/// Bind a device secret to its username using the deployment key.
 pub fn verifier(key: &[u8], username: &str, secret: &str) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC supports arbitrary keys");
     mac.update(b"hashserv-rs/device/v1\0");
@@ -44,6 +53,7 @@ pub fn verifier(key: &[u8], username: &str, secret: &str) -> String {
 fn eq(x: &str, y: &str) -> bool {
     bool::from(x.as_bytes().ct_eq(y.as_bytes()))
 }
+/// Validate and deduplicate the permission list. The `@none` marker grants nothing.
 pub fn parse_perms(mut p: Vec<String>) -> Result<Vec<String>> {
     p.retain(|v| v != "@none");
     p.sort();
@@ -67,6 +77,7 @@ fn expanded(p: &[String]) -> Value {
         json!(p)
     }
 }
+/// Identity and permission snapshot for a single protocol connection.
 #[derive(Default, Clone)]
 pub struct User {
     pub name: Option<String>,
@@ -75,10 +86,12 @@ pub struct User {
     pub managed: bool,
 }
 impl User {
+    /// Check the user and anonymous grants. User administration requires an explicit grant.
     pub fn can(&self, app: &App, perm: &str) -> bool {
         let allows = |perms: &[String]| perms.iter().any(|p| p == perm || p == "@all");
         allows(&self.perms) || (perm != "@user-admin" && allows(&app.anon))
     }
+    /// Return a protocol permission error if the requested grant is missing.
     pub fn require(&self, app: &App, perm: &str) -> Result<()> {
         ensure!(
             self.can(app, perm),
@@ -88,8 +101,8 @@ impl User {
         );
         Ok(())
     }
-    // Acquire the same grant lock as issuance, rotation, revocation and role
-    // changes. Recheck the verifier after waiting for any upstream response.
+    /// Acquire the same grant lock as issuance, rotation, revocation and role
+    /// changes. Recheck the verifier after waiting for any upstream response.
     pub async fn check_write(&self, tx: &mut crate::db::Tx<'_>, pg: bool, age: i64) -> Result<()> {
         if !self.managed {
             return Ok(());
@@ -166,6 +179,7 @@ impl User {
             }))
         }
     }
+    /// Reject an open session if its verifier or effective permissions have changed.
     pub async fn check(&self, app: &App) -> Result<()> {
         if let Some(name) = &self.name {
             let valid = Self::find(app, name)
@@ -175,6 +189,7 @@ impl User {
         }
         Ok(())
     }
+    /// Verify a username and token and replace the connection identity on success.
     pub async fn authenticate(&mut self, app: &App, d: &Value) -> Result<Value> {
         let name = field(d, "username")?;
         let secret = field(d, "token")?;
@@ -192,6 +207,7 @@ impl User {
         tokio::time::sleep(Duration::from_secs(1)).await;
         anyhow::bail!("Unable to authenticate as {}", name)
     }
+    /// Handle the native account RPCs. Device owners rotate secrets through the portal.
     pub async fn admin(&mut self, app: &App, op: &str, d: &Value) -> Result<Value> {
         let own = self.name.as_deref();
         let name = d
@@ -290,6 +306,7 @@ impl User {
         Ok(result)
     }
 }
+/// Create or reset a native administrator using the supplied password.
 pub async fn bootstrap(app: &App, name: &str, secret: &str) -> Result<()> {
     ensure!(
         !secret.is_empty() && !name.is_empty() && !app.opt.read_only,

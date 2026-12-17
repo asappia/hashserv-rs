@@ -1,4 +1,11 @@
+// SPDX-FileCopyrightText: 2026 Alessandro Sappia
 // SPDX-License-Identifier: GPL-2.0-only
+//! OEHASHEQUIV 1.1 framing for Unix, TCP and WebSocket connections.
+//!
+//! Line transports can split large JSON replies into UTF-8 chunks. WebSockets
+//! carry one text message at a time. Streaming RPCs switch to plain text until
+//! the peer sends `END` or an empty line.
+
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::{json, Value};
@@ -24,8 +31,10 @@ enum Transport {
     Lines(Framed<Box<dyn Io>, LinesCodec>),
     Web(Box<dyn Web>),
 }
+/// One bidirectional transport with JSON and plain-text modes.
 pub struct Wire(Transport);
 impl Wire {
+    /// Wrap a server stream, upgrading to WebSocket when requested.
     pub async fn accept<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         io: T,
         ws: bool,
@@ -42,6 +51,7 @@ impl Wire {
             ))
         }))
     }
+    /// Open an upstream transport, exchange headers and optionally authenticate.
     pub async fn connect(opt: &crate::Options) -> Result<Self> {
         let addr = opt.upstream.as_deref().context("missing upstream")?;
         let mut w = if let Some(path) = addr.strip_prefix("unix://") {
@@ -66,6 +76,7 @@ impl Wire {
         }
         Ok(w)
     }
+    /// Check the protocol version and respond to the optional header request.
     pub async fn handshake(&mut self) -> Result<()> {
         ensure!(self.recv().await? == "OEHASHEQUIV 1.1", "bad greeting");
         let mut reply = false;
@@ -84,6 +95,7 @@ impl Wire {
         }
         bail!("too many headers")
     }
+    /// Read one line or WebSocket text message, skipping WebSocket control pings and pongs.
     pub async fn recv(&mut self) -> Result<String> {
         match &mut self.0 {
             Transport::Lines(lines) => Ok(lines.next().await.context("EOF")??),
@@ -99,6 +111,7 @@ impl Wire {
             },
         }
     }
+    /// Write one raw streaming response or protocol header.
     pub async fn send(&mut self, s: &str) -> Result<()> {
         match &mut self.0 {
             Transport::Lines(lines) => lines.send(s.to_owned()).await?,
@@ -106,6 +119,7 @@ impl Wire {
         }
         Ok(())
     }
+    /// Decode a JSON request, reassembling line-based chunks when necessary.
     pub async fn read(&mut self) -> Result<Value> {
         let v: Value = serde_json::from_str(&self.recv().await?)?;
         if matches!(self.0, Transport::Lines(_)) && v.get("chunk-stream").is_some() {
@@ -123,6 +137,7 @@ impl Wire {
             Ok(v)
         }
     }
+    /// Serialize JSON, preserving UTF-8 and trailing whitespace across chunk boundaries.
     pub async fn write(&mut self, v: &Value) -> Result<()> {
         let text = serde_json::to_string(v)?;
         ensure!(text.len() <= MAX, "reply too large");

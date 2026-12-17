@@ -1,0 +1,61 @@
+site_name: hashserv-rs
+site_description: BitBake hash equivalence in Rust. Connect a build, manage personal credentials or operate a shared hash server.
+site_url: https://asappia.github.io/hashserv-rs/
+repo_url: https://github.com/asappia/hashserv-rs
+repo_name: asappia/hashserv-rs
+edit_uri: ""
+copyright: Copyright © 2026 Alessandro Sappia · <a href="https://github.com/asappia/hashserv-rs/blob/main/LICENSE">GPL-2.0-only</a>
+docs_dir: target/guide-src
+site_dir: target/site
+theme:
+  name: material
+  font: false
+  logo: mark.svg
+  favicon: mark.svg
+  palette:
+    - scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-night
+        name: Use dark mode
+    - scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/weather-sunny
+        name: Use light mode
+  features:
+    - content.code.copy
+    - navigation.sections
+    - navigation.expand
+    - navigation.footer
+    - navigation.top
+    - search.highlight
+extra:
+  generator: false
+extra_css:
+  - guide.css
+plugins:
+  - search
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - toc:
+      permalink: true
+nav:
+  - Overview: index.md
+  - Use BitBake:
+      - Local quick start: quickstart.md
+      - Personal tokens: tokens.md
+  - Operate a server:
+      - Publishing permissions: roles.md
+      - Helm and PostgreSQL: deploy/index.md
+      - SSO and revocation: deploy/identity.md
+  - Reference:
+      - BitBake RPCs: protocol.md
+      - Rust documentation: rust.md
+      - Testing and coverage: tests/index.md

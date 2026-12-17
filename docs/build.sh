@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Alessandro Sappia
+# SPDX-License-Identifier: GPL-2.0-only
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ "${1:-}" != "--use-ci-screenshots" ]]; then
+    python tests/responsive.py
+fi
+python docs/prepare.py
+python -m mkdocs build --strict
+
+# Both targets are named hashserv_rs. Move each complete rustdoc tree,
+# including its search index and source links, before building the next.
+export CARGO_TARGET_DIR="$PWD/target/doc-build"
+if [[ "${1:-}" == "--use-ci-screenshots" && "${GITHUB_ACTIONS:-}" == "true" ]]; then
+    export CARGO_TARGET_DIR="$PWD/target"
+fi
+export RUSTDOCFLAGS="-D warnings --html-after-content docs/rustdoc-footer.html"
+cargo test --locked --doc
+mkdir -p target/site/api
+build_reference() {
+    local section="$1"
+    shift
+    rm -rf "$CARGO_TARGET_DIR/doc"
+    cargo doc --locked --no-deps "$@"
+    test -s "$CARGO_TARGET_DIR/doc/hashserv_rs/index.html"
+    mv "$CARGO_TARGET_DIR/doc" "target/site/api/$section"
+}
+build_reference model --lib
+build_reference server --bin hashserv-rs --document-private-items
+python tests/pages.py

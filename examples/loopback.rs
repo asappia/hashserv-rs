@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2026 Alessandro Sappia
+// SPDX-License-Identifier: GPL-2.0-only
 //! Single-client protocol fixture. No credentials or external interfaces.
 //! Exits when its one loopback client disconnects.
 #![forbid(unsafe_code)]
