@@ -91,7 +91,8 @@ async fn request(p: &Shared, h: &HeaderMap, path: &str, body: Value) -> Result<R
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))?
     };
-    req.extensions_mut().insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>()?));
+    req.extensions_mut()
+        .insert(ConnectInfo("127.0.0.1:1234".parse::<SocketAddr>()?));
     req.headers_mut().extend(h.clone());
     Ok(routes(p.clone()).oneshot(req).await?)
 }
@@ -448,7 +449,10 @@ async fn private_inventory_and_csrf_failure_responses_are_consistent() -> Result
     let admin = session(&p, "admin").await?;
     let denied = request(&p, &h, "/api/stats", Value::Null).await?;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-    assert_eq!(api(&p, &admin, "/api/stats", Value::Null).await?["mappings"], 0);
+    assert_eq!(
+        api(&p, &admin, "/api/stats", Value::Null).await?["mappings"],
+        0
+    );
     let mut lengths = vec![];
     for i in [0, 32, 63] {
         let mut wrong = h.clone();

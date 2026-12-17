@@ -28,7 +28,7 @@ class CheckLinks(HTMLParser):
 
 
 # With --no-deps, rustdoc copies blanket impl comments without their crate
-# context. Resolve only the known tracing links, leaving the source view intact.
+# context. Resolve only the known tracing and Tokio links, leaving the source view intact.
 tracing = "https://docs.rs/tracing/latest/tracing/"
 links = {
     "dispatcher#setting-the-default-subscriber": "dispatcher/index.html#setting-the-default-subscriber",
@@ -53,8 +53,13 @@ for page in root.rglob("*.html"):
         for old, new in links.items():
             content = content.replace(f'href="{old}"', f'href="{tracing}{new}"')
         content = re.sub(
-            r'href="(AsyncRead|AsyncWrite)::(poll_\w+)"',
+            r'href="(AsyncRead|AsyncWrite)::(poll_read|poll_write|poll_flush|poll_shutdown)"',
             r'href="https://docs.rs/tokio/latest/tokio/io/trait.\1.html#tymethod.\2"',
+            content,
+        )
+        content = re.sub(
+            r'href="(AsyncReadExt|AsyncWriteExt|AsyncWrite)::(\w+)"',
+            r'href="https://docs.rs/tokio/latest/tokio/io/trait.\1.html#method.\2"',
             content,
         )
         if content != original:

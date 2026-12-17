@@ -284,15 +284,25 @@ async fn stats_do_not_publish_login_latency_and_can_be_private() -> Result<()> {
     let server = app(&["--private-stats"]).await?;
     let mut admin = operator(&server).await?;
     let (mut client, mut peer) = pair().await?;
-    client.write(&json!({"auth":{"username":"operator","token":"test-only"}})).await?;
+    client
+        .write(&json!({"auth":{"username":"operator","token":"test-only"}}))
+        .await?;
     let mut user = User::default();
     request(&server, &mut peer, &mut user).await?;
     assert_eq!(client.read().await?["result"], true);
     let stats = dispatch(&server, &mut admin, "get-stats", &Value::Null).await?;
     assert_eq!(stats["requests"]["num"], 1);
     assert_eq!(stats["requests"]["total_time"], 0.0);
-    let login = admin.admin(&server, "new-user", &json!({"username":"reader","permissions":["@read"]})).await?;
+    let login = admin
+        .admin(
+            &server,
+            "new-user",
+            &json!({"username":"reader","permissions":["@read"]}),
+        )
+        .await?;
     user.authenticate(&server, &login).await?;
-    assert!(dispatch(&server, &mut user, "get-stats", &Value::Null).await.is_err());
+    assert!(dispatch(&server, &mut user, "get-stats", &Value::Null)
+        .await
+        .is_err());
     Ok(())
 }
