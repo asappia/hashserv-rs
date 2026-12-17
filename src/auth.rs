@@ -41,6 +41,13 @@ fn hash(salt: &str, secret: &str) -> String {
 fn native_hash(secret: &str) -> String {
     hash(&format!("{:016x}", OsRng.next_u64()), secret)
 }
+/// Verify a BitBake native credential using the salt stored with the digest.
+fn verify_native(stored: &str, secret: &str) -> bool {
+    stored
+        .strip_prefix("sha256:")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(salt, _)| !salt.is_empty() && eq(&hash(salt, secret), stored))
+}
 /// Bind a device secret to its username using the deployment key.
 pub fn verifier(key: &[u8], username: &str, secret: &str) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC supports arbitrary keys");
@@ -194,12 +201,12 @@ impl User {
         let name = field(d, "username")?;
         let secret = field(d, "token")?;
         if let Some(u) = Self::find(app, name).await? {
-            let check = if u.managed {
-                verifier(&app.key, name, secret)
+            let valid = if u.managed {
+                eq(&verifier(&app.key, name, secret), &u.stamp)
             } else {
-                hash(u.stamp.split(':').nth(1).unwrap_or(""), secret)
+                verify_native(&u.stamp, secret)
             };
-            if eq(&check, &u.stamp) {
+            if valid {
                 *self = u;
                 return Ok(json!({"result":true,"username":name,"permissions":self.perms}));
             }

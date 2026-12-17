@@ -13,12 +13,24 @@ fn different_users_have_different_verifiers() {
 fn native_credentials_verify_only_with_the_original_salt_and_secret() {
     let secret = token();
     assert_eq!(secret.len(), 64);
-    assert_ne!(secret, token());
     let stored = native_hash(&secret);
-    let salt = stored.split(':').nth(1).unwrap();
-    assert!(eq(&stored, &hash(salt, &secret)));
-    assert!(!eq(&stored, &hash(salt, "wrong")));
-    assert!(!eq(&stored, &hash("other", &secret)));
+    assert!(verify_native(&stored, &secret));
+    assert!(!verify_native(&stored, &token()));
+
+    // Keep the original digest but swap in a freshly generated salt.
+    let other = native_hash(&secret);
+    let (prefix, _) = other.rsplit_once(':').unwrap();
+    let (_, digest) = stored.rsplit_once(':').unwrap();
+    assert!(!verify_native(&format!("{prefix}:{digest}"), &secret));
+}
+
+#[test]
+fn native_credentials_require_a_stored_salt() {
+    let secret = token();
+    let digest = Sha256::digest(secret.as_bytes());
+    assert!(!verify_native(&format!("sha256::{digest:x}"), &secret));
+    assert!(!verify_native(&format!("sha256:{digest:x}"), &secret));
+    assert!(!verify_native("", &secret));
 }
 
 #[test]
