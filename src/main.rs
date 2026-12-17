@@ -364,3 +364,6 @@ async fn main() -> Result<()> {
     }
     listen(app).await
 }
+
+#[cfg(test)]
+mod tests;
