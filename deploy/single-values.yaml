@@ -1,0 +1,6 @@
+# One BitBake endpoint. Native accounts use their individual permissions.
+servers:
+  shared:
+    mode: readWrite
+    auth: native
+    replicas: 1

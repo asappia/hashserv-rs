@@ -33,10 +33,13 @@ with ExitStack() as stack:
     admin = enter(client(writer))
     user = admin.new_user("ci-read", ["@read"])
     admin.report_unihash("a",METHOD,digest("out"),digest("u"))
-    for release in ("local","remote"):
-        endpoint = enter(service(release+"-hashserv-reader"))
+    for name in ("local-hashserv-reader", "remote-hashserv-shared"):
+        endpoint = enter(service(name))
         reader = enter(client(endpoint, user))
         assert reader.get_unihash(METHOD,"a") == digest("u")
         assert reader.report_unihash("b",METHOD,digest("out"),digest("v"))["unihash"] == digest("u")
         assert admin.get_unihash(METHOD,"b") is None
-    print("BitBake read from both Helm releases without a reader write")
+    with client(endpoint) as shared:
+        shared.report_unihash("c", METHOD, digest("new"), digest("new"))
+        assert admin.get_unihash(METHOD, "c") == digest("new")
+    print("Paired and single-server Helm deployments passed read and write isolation checks")

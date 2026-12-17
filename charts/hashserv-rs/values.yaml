@@ -23,6 +23,11 @@ postgresql:
     writerUser: hashserv_writer
     readerUser: hashserv_reader
     portalUser: hashserv_portal
+# Set servers to a map of named endpoints to replace the default pair.
+# Each entry has mode (readOnly/readWrite), auth (native/managed/mixed),
+# replicas and optional bootstrapSecret and resources.
+servers: null
+# Compatibility settings for the default pair.
 writer:
   replicas: 1
   # Supply admin-user and admin-password only during bootstrap.
@@ -41,16 +46,19 @@ portal:
   bitbakeEndpoint: ""
   issuer: ""
   clientId: ""
-  samlAlias: entra-saml
-  tenantId: ""
-  enterpriseAppId: ""
+  # Live checks use a SCIM 2.0 base URL or an HTTPS policy decision URL.
+  accessMode: scim
+  accessUrl: ""
   readerGroupId: ""
-  graphClientId: ""
+  directoryClaim: sub
 ingress:
   enabled: false
   className: ""
   annotations: {}
-  readerHost: ""
+  # Expose exactly one selected endpoint. The portal host is separate.
+  server: reader
+  serverHost: ""
+  readerHost: ""  # legacy fallback for serverHost
   portalHost: ""
   tlsSecret: ""
 resources:

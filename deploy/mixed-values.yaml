@@ -1,0 +1,8 @@
+# Layer on top of portal-values.yaml for one shared BitBake endpoint.
+servers:
+  shared:
+    mode: readWrite
+    auth: mixed
+    replicas: 1
+ingress:
+  server: shared

@@ -8,6 +8,12 @@ helm template demo "$chart" --set postgresql.mode=external,postgresql.external.h
 helm template demo "$chart" -f deploy/portal-values.yaml > /tmp/portal.yaml
 helm template demo "$chart" -f deploy/portal-values.yaml --set portal.tokenTTLDays=100 > /tmp/portal100.yaml
 if helm template bad "$chart" -f deploy/portal-values.yaml --set portal.tokenTTLDays=0 >/dev/null 2>&1; then exit 1; fi
+helm template demo "$chart" -f deploy/single-values.yaml > /tmp/single.yaml
+helm template demo "$chart" -f deploy/portal-values.yaml -f deploy/mixed-values.yaml --set portal.accessMode=policy > /tmp/mixed.yaml
+helm template demo "$chart" -f deploy/portal-values.yaml -f deploy/split-values.yaml > /tmp/split.yaml
+helm template demo "$chart" --set servers.mirror.mode=readOnly > /tmp/readonly.yaml
+if helm template bad "$chart" --set servers.bad.mode=invalid >/dev/null 2>&1; then exit 1; fi
+if helm template bad "$chart" -f deploy/single-values.yaml --set ingress.enabled=true >/dev/null 2>&1; then exit 1; fi
 python3 tests/render.py
 if helm template bad "$chart" --set postgresql.mode=external >/dev/null 2>&1; then exit 1; fi
 helm package "$chart" -d target
@@ -35,7 +41,7 @@ diagnose() {
 }
 helm install local "$chart" --set writer.bootstrapSecret=bootstrap --wait --timeout 4m || { diagnose; exit 1; }
 # Second release connects to a database outside that release.
-helm install remote "$chart" --set postgresql.mode=external,postgresql.external.host=local-hashserv-postgres,postgresql.external.sslmode=disable --wait --timeout 3m || { diagnose; exit 1; }
+helm install remote "$chart" -f deploy/single-values.yaml --set postgresql.mode=external,postgresql.external.host=local-hashserv-postgres,postgresql.external.sslmode=disable --wait --timeout 3m || { diagnose; exit 1; }
 test "$(kubectl get statefulset -o name | wc -l)" -eq 1
 test "$(kubectl get pvc -o name | wc -l)" -eq 1
 python3 tests/cluster.py

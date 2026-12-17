@@ -40,3 +40,21 @@ capabilities:
 seccompProfile:
   type: RuntimeDefault
 {{- end -}}
+
+{{/* Explicit server maps replace the preset instead of merging extra pods into it. */}}
+{{- define "hs.servers" -}}
+{{- if eq .Values.servers nil -}}
+writer:
+  mode: readWrite
+  auth: native
+  replicas: {{ .Values.writer.replicas }}
+  bootstrapSecret: {{ .Values.writer.bootstrapSecret | quote }}
+reader:
+  mode: readOnly
+  auth: {{ ternary "managed" "native" (or .Values.reader.managedOnly .Values.portal.enabled) }}
+  replicas: {{ .Values.reader.replicas }}
+{{- else -}}
+{{- if not (kindIs "map" .Values.servers) }}{{ fail "servers must be a map of named endpoints" }}{{ end -}}
+{{- toYaml .Values.servers -}}
+{{- end -}}
+{{- end -}}

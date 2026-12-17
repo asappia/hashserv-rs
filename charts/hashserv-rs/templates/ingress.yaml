@@ -1,5 +1,9 @@
 {{- $ing := .Values.ingress -}}
 {{- if $ing.enabled }}
+{{- $host := default $ing.readerHost $ing.serverHost -}}
+{{- $servers := include "hs.servers" . | fromYaml -}}
+{{- if and $ing.server (not (hasKey $servers $ing.server)) }}{{ fail "ingress.server must name a configured endpoint" }}{{ end -}}
+{{- if and (not $ing.server) (not .Values.portal.enabled) }}{{ fail "no ingress target" }}{{ end }}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -14,20 +18,24 @@ spec:
   tls:
     - secretName: {{ required "provide ingress.tlsSecret" $ing.tlsSecret }}
       hosts:
-        - {{ required "provide ingress.readerHost" $ing.readerHost }}
+        {{- if $ing.server }}
+        - {{ required "provide ingress.serverHost" $host }}
+        {{- end }}
         {{- if .Values.portal.enabled }}
         - {{ required "provide ingress.portalHost" $ing.portalHost }}
         {{- end }}
   rules:
-    - host: {{ $ing.readerHost }}
+    {{- if $ing.server }}
+    - host: {{ $host }}
       http:
         paths:
           - path: /
             pathType: Prefix
             backend:
               service:
-                name: {{ include "hs.name" . }}-reader
+                name: {{ include "hs.name" . }}-{{ $ing.server }}
                 port: {name: http}
+    {{- end }}
     {{- if .Values.portal.enabled }}
     - host: {{ $ing.portalHost }}
       http:

@@ -71,7 +71,10 @@ impl Identity {
             .error_for_status()?
             .json()
             .await?;
-        ensure!(metadata["issuer"] == issuer, "SSO discovery issuer mismatch");
+        ensure!(
+            metadata["issuer"] == issuer,
+            "SSO discovery issuer mismatch"
+        );
         let access = endpoint(&setting("HS_ACCESS_URL")?, fixture)?;
         let group = match setting("HS_ACCESS_MODE")?.as_str() {
             "scim" => Some(setting("HS_READER_GROUP")?),
@@ -177,7 +180,12 @@ impl Identity {
         let id = field(&v, &self.directory_claim)?;
         ensure!(!sub.is_empty() && !id.is_empty(), "missing identity");
         // Never interpret a subject issued by another authority in this directory.
-        Ok(serde_json::to_string(&(&self.issuer, &self.client, sub, id))?)
+        Ok(serde_json::to_string(&(
+            &self.issuer,
+            &self.client,
+            sub,
+            id,
+        ))?)
     }
 
     pub async fn entitled(&self, subject: &str) -> Result<bool> {

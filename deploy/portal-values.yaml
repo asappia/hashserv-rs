@@ -1,16 +1,16 @@
-# Replace example IDs and names. No credentials belong in this file.
+# Replace the example endpoints and identifiers. Supply secrets separately.
 portal:
   enabled: true
   publicUrl: https://credentials.example.org
   bitbakeEndpoint: wss://hashes.example.org/ws
-  issuer: https://id.example.org/realms/build
+  issuer: https://sso.example.org
   clientId: hashserv-portal
-  tenantId: "11111111-1111-1111-1111-111111111111"
-  enterpriseAppId: "22222222-2222-2222-2222-222222222222"
-  readerGroupId: "33333333-3333-3333-3333-333333333333"
-  graphClientId: "44444444-4444-4444-4444-444444444444"
+  accessMode: scim
+  accessUrl: https://directory.example.org/scim/v2
+  readerGroupId: build-readers
 ingress:
   enabled: true
-  readerHost: hashes.example.org
+  server: reader
+  serverHost: hashes.example.org
   portalHost: credentials.example.org
   tlsSecret: hashserv-tls
