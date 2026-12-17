@@ -22,3 +22,175 @@ fn statistics_use_sample_deviation_and_handle_empty_sets() {
         json!({"num":3,"total_time":12.0,"average":4.0,"max_time":6.0,"stdev":2.0})
     );
 }
+
+use crate::tests::{app, operator};
+use tokio::net::TcpListener;
+
+async fn pair() -> Result<(Wire, Wire)> {
+    let (a, b) = tokio::io::duplex(65536);
+    Ok((Wire::accept(a, false).await?, Wire::accept(b, false).await?))
+}
+
+#[tokio::test]
+async fn read_permission_allows_equivalence_lookup_without_publishing() -> Result<()> {
+    let server = app(&[]).await?;
+    let mut admin = operator(&server).await?;
+    let mut reader = User::default();
+    let data = json!({"method":"m","taskhash":"a","unihash":"a".repeat(64),"outhash":"o","owner":"spoof"});
+    assert!(dispatch(&server, &mut reader, "get", &data).await.is_err());
+    let result = dispatch(&server, &mut admin, "report", &data).await?;
+    assert_eq!(result, row("m", "a", &"a".repeat(64)));
+    let add = json!({"username":"reader","permissions":["@read"]});
+    let login = dispatch(&server, &mut admin, "new-user", &add).await?;
+    dispatch(&server, &mut reader, "auth", &login).await?;
+    let full = json!({"method":"m","taskhash":"a","all":true});
+    let stored = dispatch(&server, &mut reader, "get", &full).await?;
+    assert_eq!(stored["owner"], "operator");
+    let mut other = json!({"method":"m","taskhash":"b","unihash":"b".repeat(64),"outhash":"o"});
+    assert_eq!(lookup(&server, "get-outhash", &other).await?, stored);
+    for output in ["o", "new"] {
+        other["outhash"] = json!(output);
+        let answer = dispatch(&server, &mut reader, "report", &other).await?;
+        let expected = if output == "o" { &data } else { &other };
+        assert_eq!(answer["unihash"], expected["unihash"]);
+        assert!(lookup(&server, "get", &other).await?.is_null());
+    }
+    for op in ["report-equiv", "gc-status", "reset-stats"] {
+        assert!(dispatch(&server, &mut reader, op, &other).await.is_err());
+    }
+    let saved = dispatch(&server, &mut admin, "report-equiv", &other).await?;
+    assert_eq!(lookup(&server, "get", &other).await?, saved);
+    measure(&server, Instant::now());
+    let before = dispatch(&server, &mut admin, "reset-stats", &Value::Null).await?;
+    let after = dispatch(&server, &mut reader, "get-stats", &Value::Null).await?;
+    assert_eq!(before["requests"]["num"], 1);
+    assert_eq!(after["requests"]["num"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn streams_preserve_order_and_return_to_rpc_after_end() -> Result<()> {
+    let server = app(&[]).await?;
+    let mut admin = operator(&server).await?;
+    let hash = "a".repeat(64);
+    dispatch(&server, &mut admin, "report-equiv", &row("m", "t", &hash)).await?;
+    let (mut client, mut peer) = pair().await?;
+    let login = json!({"auth":{"username":"operator","token":"test-only"}});
+    client.write(&login).await?;
+    client.write(&json!({"get-stream":null})).await?;
+    for line in ["m t", "m missing", "END"] {
+        client.send(line).await?;
+    }
+    client.write(&json!({"exists-stream":null})).await?;
+    for line in [hash.as_str(), "missing", "END"] {
+        client.send(line).await?;
+    }
+    client.write(&json!({"gc-mark-stream":null})).await?;
+    let mark = json!({"mark":"keep","where":{"taskhash":"t"}});
+    client.write(&mark).await?;
+    client.send("END").await?;
+    client.write(&json!({"gc-status":null})).await?;
+    client.write(&json!({"ping":null})).await?;
+    client.write(&json!({"ping":null,"auth":null})).await?;
+    let err = timeout(Duration::from_secs(5), run(&server, &mut peer)).await?;
+    assert_eq!(err.unwrap_err().to_string(), "invalid request");
+    drop(peer);
+    assert_eq!(client.read().await?["result"], true);
+    for expected in [[hash.as_str(), "", "ok"], ["true", "false", "ok"]] {
+        assert_eq!(client.read().await?, "ok");
+        for line in expected {
+            assert_eq!(client.recv().await?, line);
+        }
+    }
+    assert_eq!(client.read().await?, "ok");
+    assert_eq!(client.read().await?["count"], 1);
+    assert_eq!(client.recv().await?, "ok");
+    assert_eq!(client.read().await?["keep"], 1);
+    assert_eq!(client.read().await?, json!({"alive":true}));
+    Ok(())
+}
+
+#[tokio::test]
+async fn invoke_errors_hide_database_details_and_close_the_session() -> Result<()> {
+    let server = app(&[]).await?;
+    operator(&server).await?;
+    sqlx::query("DROP TABLE unihashes_v3")
+        .execute(&server.db.pool)
+        .await?;
+    for authenticated in [false, true] {
+        let (mut client, mut peer) = pair().await?;
+        if authenticated {
+            let auth = json!({"auth":{"username":"operator","token":"test-only"}});
+            client.write(&auth).await?;
+        }
+        let get = json!({"get":{"method":"m","taskhash":"t"}});
+        client.write(&get).await?;
+        assert!(timeout(Duration::from_secs(5), run(&server, &mut peer)).await?.is_err());
+        drop(peer);
+        if authenticated {
+            assert_eq!(client.read().await?["result"], true);
+        }
+        let reply = client.read().await?;
+        let message = field(&reply["invoke-error"], "message")?;
+        if authenticated {
+            assert_eq!(message, "storage error");
+        } else {
+            assert!(message.contains("not allowed"));
+        }
+        assert!(client.recv().await.is_err());
+    }
+    assert_eq!(server.errors.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+async fn accept_upstream(listener: &TcpListener) -> Result<Wire> {
+    let mut peer = Wire::accept(listener.accept().await?.0, false).await?;
+    peer.handshake().await?;
+    Ok(peer)
+}
+
+#[tokio::test]
+async fn upstream_stream_forwards_only_misses_and_backfills_metadata() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?.to_string();
+    let server = app(&["--upstream", &addr]).await?;
+    let mut admin = operator(&server).await?;
+    let known = row("m", "local", &"a".repeat(64));
+    dispatch(&server, &mut admin, "report-equiv", &known).await?;
+    let upstream = async {
+        let mut peer = accept_upstream(&listener).await?;
+        assert_eq!(peer.read().await?, json!({"get-stream":null}));
+        peer.write(&json!("ok")).await?;
+        assert_eq!(peer.recv().await?, "m remote");
+        assert_eq!(peer.recv().await?, "END");
+        peer.send(&"b".repeat(64)).await?;
+        peer.send("ok").await?;
+        let mut query = accept_upstream(&listener).await?;
+        let mut data = row("m", "remote", &"b".repeat(64));
+        data["all"] = json!(true);
+        assert_eq!(query.read().await?, json!({"get":data}));
+        data["outhash"] = json!("output");
+        data["PN"] = json!("package");
+        query.write(&data).await
+    };
+    let local = async {
+        let (mut client, mut peer) = pair().await?;
+        for line in ["m local", "m remote", "END"] {
+            client.send(line).await?;
+        }
+        stream(&server, &admin, &mut peer, "get-stream").await?;
+        assert_eq!(client.read().await?, "ok");
+        assert_eq!(client.recv().await?, "a".repeat(64));
+        assert_eq!(client.recv().await?, "b".repeat(64));
+        assert_eq!(client.recv().await?, "ok");
+        dispatch(&server, &mut admin, "backfill-wait", &Value::Null).await?;
+        let full = server.db.full("m", "remote", false, true).await?;
+        assert_eq!(full["PN"], "package");
+        Ok::<(), anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::try_join!(upstream, local)
+    })
+    .await??;
+    Ok(())
+}

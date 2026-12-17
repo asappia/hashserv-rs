@@ -67,10 +67,15 @@ async fn changing_permissions_or_deleting_accounts_ends_existing_access() -> Res
     let roster = admin.admin(&app, "get-all-users", &Value::Null).await?;
     assert_eq!(roster["users"][0], info);
     assert_eq!(roster["users"][1]["permissions"], json!(ALL));
-    assert!(!roster.to_string().contains(account["token"].as_str().unwrap()));
+    assert!(!roster
+        .to_string()
+        .contains(account["token"].as_str().unwrap()));
     let grant = json!({"username":"alice","permissions":["@report","@read"]});
     assert!(alice.admin(&app, "set-user-perms", &grant).await.is_err());
-    assert!(alice.admin(&app, "get-all-users", &Value::Null).await.is_err());
+    assert!(alice
+        .admin(&app, "get-all-users", &Value::Null)
+        .await
+        .is_err());
     admin.admin(&app, "set-user-perms", &grant).await?;
     assert!(alice.check(&app).await.is_err());
     alice.authenticate(&app, &account).await?;
