@@ -20,6 +20,10 @@ helm template demo "$chart" --set servers.mirror.mode=readOnly > /tmp/readonly.y
 helm template demo "$chart" -f deploy/portal-values.yaml -f deploy/personal-values.yaml > /tmp/personal.yaml
 if helm template bad "$chart" --set servers.bad.mode=invalid >/dev/null 2>&1; then exit 1; fi
 if helm template bad "$chart" -f deploy/single-values.yaml --set ingress.enabled=true >/dev/null 2>&1; then exit 1; fi
+digest="sha256:$(printf 'a%.0s' {1..64})"
+helm template demo "$chart" -f deploy/portal-values.yaml --set-string image.digest="$digest" > /tmp/digest.yaml
+helm template demo "$chart" --set servers.mirror.mode=readOnly --set-string image.digest="$digest" > /tmp/migrate.yaml
+if helm template bad "$chart" --set-string image.digest=sha256:bad >/dev/null 2>&1; then exit 1; fi
 python3 tests/render.py
 if helm template bad "$chart" --set postgresql.mode=external >/dev/null 2>&1; then exit 1; fi
 helm package "$chart" -d target

@@ -21,6 +21,10 @@
 {{- if $p.enabled }}{{- $_ := set $servers "portal" (dict "mode" "portal") }}{{- end -}}
 {{- if not $servers }}{{ fail "enable the portal or configure a server" }}{{ end -}}
 {{- $image := printf "%s:%s" .Values.image.repository .Values.image.tag -}}
+{{- with .Values.image.digest -}}
+{{- if not (regexMatch "^sha256:[a-f0-9]{64}$" .) }}{{ fail "invalid image.digest" }}{{ end -}}
+{{- $image = printf "%s@%s" $.Values.image.repository . -}}
+{{- end -}}
 {{- range $id, $config := $servers }}
 {{- $portal := eq $id "portal" }}
 {{- $reader := eq $config.mode "readOnly" }}

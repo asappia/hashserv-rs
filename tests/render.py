@@ -66,3 +66,21 @@ assert "--read-only" not in args(split["automation"])
 assert "HS_DEVICE_KEY" not in str(split["automation"])
 routes = str(next(d for d in resources("split") if d["kind"] == "Ingress"))
 assert "demo-hashserv-developers" in routes and "automation" not in routes
+
+# The container tested in kind must be selectable by digest everywhere.
+with open("charts/hashserv-rs/Chart.yaml") as chart:
+    release = yaml.safe_load(chart)["appVersion"]
+for profile in ("portal", "digest", "migrate"):
+    suffix = ":" + release if profile == "portal" else "@sha256:" + "a" * 64
+    seen = set()
+    for resource in resources(profile):
+        if resource["kind"] not in ("Deployment", "Job"):
+            continue
+        pod = resource["spec"]["template"]["spec"]
+        for container in pod.get("initContainers", []) + pod["containers"]:
+            seen.add(container["name"])
+            assert container["image"] == "ghcr.io/asappia/hashserv-rs" + suffix
+            security = container["securityContext"]
+            assert security["runAsNonRoot"] and security["runAsUser"] == 65532
+            assert security["readOnlyRootFilesystem"] and not security["allowPrivilegeEscalation"]
+    assert seen
