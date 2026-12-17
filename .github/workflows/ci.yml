@@ -3,6 +3,24 @@ on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
+  responsive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Chrome at phone, tablet and desktop sizes
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install playwright
+          .venv/bin/python tests/responsive.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: responsive-screenshots
+          path: target/screenshots/
+          retention-days: 7
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

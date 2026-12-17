@@ -19,3 +19,19 @@ small{display:block;color:#4e6279}
 .danger,#error{color:#9d302b}
 pre{background:#152941;color:#ccf5df;border-radius:6px;padding:14px;white-space:pre-wrap;overflow-wrap:anywhere}
 [hidden]{display:none!important}
+button,a{display:inline-flex;min-height:44px;align-items:center;justify-content:center}
+button,input,a{max-width:100%}
+:focus-visible{outline:3px solid #1478b6;outline-offset:3px}
+.device>div{min-width:0;max-width:100%}
+@media(max-width:560px){
+  header,main{padding:18px}
+  header{height:78px}
+  main{padding-top:34px}
+  form,#once{padding:16px}
+  form div{display:grid;grid-template-columns:minmax(0,1fr)}
+  .actions{width:100%}
+  .actions button{flex:1}
+  h2{margin:0}
+  .row{margin-bottom:16px}
+  pre{font-size:13px;line-height:1.6}
+}

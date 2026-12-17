@@ -98,9 +98,9 @@ struct Options {
     portal_bind: Option<String>,
     #[arg(long)]
     no_migrate: bool,
-    #[arg(long, requires="migrate_only", conflicts_with="no_migrate")]
+    #[arg(long, requires = "migrate_only", conflicts_with = "no_migrate")]
     grant_roles: bool,
-    #[arg(long, requires="grant_roles")]
+    #[arg(long, requires = "grant_roles")]
     restrict_reader: bool,
 }
 struct App {
@@ -155,7 +155,7 @@ async fn metrics(app: Arc<App>, bind: &str) -> Result<()> {
         .route("/ready",get(move||async move{
             if sqlx::query("SELECT 1 FROM unihashes_v3 LIMIT 1").execute(&db.pool).await.is_ok(){StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE}
         })).route("/metrics",get(move||async move{
-            format!("hashserv_requests_total {}\nhashserv_errors_total {}\nhashserv_connections {}\n",app.requests.load(Ordering::Relaxed),app.errors.load(Ordering::Relaxed),app.opt.max_connections-app.slots.available_permits())
+            format!("hashserv_requests_total {}\nhashserv_errors_total {}\nhashserv_connections {}\nhashserv_backfill_pending {}\n",app.requests.load(Ordering::Relaxed),app.errors.load(Ordering::Relaxed),app.opt.max_connections-app.slots.available_permits(),app.queue.max_capacity()-app.queue.capacity())
         }));
     tokio::spawn(async move {
         let _ = axum::serve(listener, routes).await;
@@ -306,13 +306,15 @@ async fn main() -> Result<()> {
     }
     let db = db::Db::open(&opt.database, opt.read_only, !opt.no_migrate).await?;
     if opt.grant_roles {
-        let grants=include_str!("../deploy/grants.sql");
-        let mut tx=db.pool.begin().await?;
-        for stmt in grants.split(';').filter(|s|!s.trim().is_empty()){
+        let grants = include_str!("../deploy/grants.sql");
+        let mut tx = db.pool.begin().await?;
+        for stmt in grants.split(';').filter(|s| !s.trim().is_empty()) {
             sqlx::query(stmt).execute(&mut *tx).await?;
         }
         if !opt.restrict_reader {
-            sqlx::query("GRANT SELECT ON users TO hashserv_reader").execute(&mut *tx).await?;
+            sqlx::query("GRANT SELECT ON users TO hashserv_reader")
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
     }

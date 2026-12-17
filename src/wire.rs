@@ -134,7 +134,15 @@ impl Wire {
                 while !rest.is_char_boundary(n) {
                     n -= 1;
                 }
-                self.send(&rest[..n]).await?;
+                // StreamConnection.recv() strips trailing whitespace in Python.
+                // Compact JSON only contains literal whitespace inside strings.
+                let part = &rest[..n];
+                if let Some(last) = part.chars().next_back().filter(|c| c.is_whitespace()) {
+                    let escaped = format!("{}\\u{:04x}", &part[..n - last.len_utf8()], last as u32);
+                    self.send(&escaped).await?;
+                } else {
+                    self.send(part).await?;
+                }
                 rest = &rest[n..];
             }
             self.send("").await
