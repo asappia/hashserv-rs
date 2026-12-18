@@ -371,9 +371,10 @@ impl Db {
             let mut usage = json!({});
             for table in ["config", "users", "unihashes_v3", "outhashes_v2"] {
                 // Table names come exclusively from the fixed array above.
-                let n: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
-                    .fetch_one(&self.pool)
-                    .await?;
+                let n: i64 =
+                    sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                        .fetch_one(&self.pool)
+                        .await?;
                 usage[table] = json!({"rows":n});
             }
             return Ok(json!({"usage":usage}));

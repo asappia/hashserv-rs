@@ -546,9 +546,10 @@ async fn lifecycle_limits_preserve_revocation_and_bound_audit_and_device_history
         ("hs_audit", 2),
         ("hs_lifecycle", 1),
     ] {
-        let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
-            .fetch_one(&p.db.pool)
-            .await?;
+        let n: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(&p.db.pool)
+                .await?;
         assert_eq!(n, expected, "{table}");
     }
     let n: i64 = sqlx::query_scalar("SELECT events FROM hs_audit_rollup WHERE action='revoke'")
