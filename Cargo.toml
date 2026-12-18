@@ -28,7 +28,7 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tower = { version = "0.5", features = ["util"] }
 ipnet = "2"
-jsonwebtoken = { version="10", features=["rust_crypto"] }
+jsonwebtoken = { version="10", default-features=false, features=["aws_lc_rs"] }
 rand = "0.8"
 reqwest = { version="0.12", default-features=false, features=["json","rustls-tls"] }
 rustls-pemfile = "2"
@@ -36,7 +36,11 @@ serde = { version="1", features=["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 socket2 = { version="0.6", features=["all"] }
-sqlx = { version="0.8", default-features=false, features=["runtime-tokio","tls-rustls-ring","postgres","sqlite","any"] }
+# Pin the two supported SQLx drivers and the core to the same version.
+# The umbrella crate resolves optional MySQL/macros into Cargo.lock.
+sqlx-core = { version="=0.8.6", default-features=false, features=["_rt-tokio","_tls-rustls-ring-webpki","any","offline","migrate"] }
+sqlx-postgres = { version="=0.8.6", default-features=false, features=["any"] }
+sqlx-sqlite = { version="=0.8.6", default-features=false, features=["any","bundled"] }
 subtle = "2"
 tokio = { version="1", features=["full"] }
 tokio-rustls = { version="0.26", default-features=false, features=["aws_lc_rs","tls12"] }
@@ -47,7 +51,7 @@ uuid = { version="1", features=["v4"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
-rsa = { version = "0.9", default-features = false, features = ["std"] }
+aws-lc-rs = { version = "1", features = ["ring-io"] }
 
 [profile.dev]
 debug = 0

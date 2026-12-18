@@ -68,6 +68,22 @@ jobs:
           restore-keys: cargo-linux-
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
+      - name: Reject unexpected RSA and MySQL dependencies
+        run: |
+          cargo metadata --locked --format-version 1 > /tmp/hashserv-cargo-metadata.json
+          python3 - <<'PY'
+          import json
+          import tomllib
+          forbidden = {"rsa", "sqlx-mysql"}
+          with open("Cargo.lock", "rb") as stream:
+              locked = tomllib.load(stream)["package"]
+          with open("/tmp/hashserv-cargo-metadata.json") as stream:
+              resolved = json.load(stream)["packages"]
+          for packages in (locked, resolved):
+              unexpected = sorted({p["name"] for p in packages} & forbidden)
+              if unexpected:
+                  raise SystemExit(f"Unexpected dependencies: {unexpected}")
+          PY
       - name: Run Rust unit and integration tests
         run: cargo test --locked --workspace --all-targets --all-features
       - name: Run Clippy and reject warnings
