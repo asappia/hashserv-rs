@@ -1,0 +1,35 @@
+name: Resolve dependency lock
+on:
+  push:
+    branches: [security/dependabot-rsa]
+    paths:
+      - .github/workflows/dependency-lock-refresh.yml
+permissions:
+  contents: read
+jobs:
+  lock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Resolve SQLx 0.9.1 without unrelated updates
+        run: |
+          rustc --version
+          cargo metadata --format-version 1 > /tmp/hashserv-metadata.json
+          cargo metadata --locked --format-version 1 > /dev/null
+          python3 - <<'PY'
+          import tomllib
+          with open("Cargo.lock", "rb") as f:
+              packages = tomllib.load(f)["package"]
+          assert not any(p["name"] == "rsa" for p in packages)
+          assert any(p["name"] == "sqlx" and p["version"] == "0.9.1" for p in packages)
+          PY
+          echo LOCKFILE_BEGIN
+          cat Cargo.lock
+          echo LOCKFILE_END
+      - name: Check formatting and compilation
+        run: |
+          cargo fmt --all -- --check
+          cargo check --locked --all-targets --all-features

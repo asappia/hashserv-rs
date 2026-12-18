@@ -6,7 +6,7 @@
 //! fetches full records asynchronously. A drain reports any failures since
 //! the previous drain.
 
-use crate::{auth::User, field, sqlx, valid, App, Wire};
+use crate::{auth::User, field, valid, App, Wire};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{

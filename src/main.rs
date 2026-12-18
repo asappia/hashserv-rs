@@ -26,7 +26,6 @@ mod limits;
 mod portal;
 mod proxy;
 mod rpc;
-mod sqlx;
 mod wire;
 use anyhow::{ensure, Context, Result};
 use axum::{http::StatusCode, routing::get, Router};
@@ -605,7 +604,10 @@ async fn run(opt: Options) -> Result<()> {
         let grants = include_str!("../deploy/grants.sql");
         let mut tx = db.pool.begin().await?;
         for stmt in grants.split(';').filter(|s| !s.trim().is_empty()) {
-            sqlx::query(stmt).execute(&mut *tx).await?;
+            // Statements are split only from the compile-time included grants.sql.
+            sqlx::query(sqlx::AssertSqlSafe(stmt))
+                .execute(&mut *tx)
+                .await?;
         }
         if !opt.restrict_reader {
             sqlx::query("GRANT SELECT ON users TO hashserv_reader")
