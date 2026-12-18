@@ -74,15 +74,20 @@ jobs:
           python3 - <<'PY'
           import json
           import tomllib
-          forbidden = {"rsa", "sqlx-mysql"}
           with open("Cargo.lock", "rb") as stream:
               locked = tomllib.load(stream)["package"]
           with open("/tmp/hashserv-cargo-metadata.json") as stream:
-              resolved = json.load(stream)["packages"]
-          for packages in (locked, resolved):
-              unexpected = sorted({p["name"] for p in packages} & forbidden)
-              if unexpected:
-                  raise SystemExit(f"Unexpected dependencies: {unexpected}")
+              metadata = json.load(stream)
+          if any(p["name"] == "rsa" for p in locked + metadata["packages"]):
+              raise SystemExit("Unexpected RustCrypto rsa dependency")
+          packages = {p["id"]: p for p in metadata["packages"]}
+          for node in metadata["resolve"]["nodes"]:
+              package = packages[node["id"]]
+              if package["name"] == "sqlx-mysql" or (
+                  package["name"] == "sqlx"
+                  and {"mysql", "mysql-rsa"} & set(node["features"])
+              ):
+                  raise SystemExit("Unexpected active MySQL driver or RSA feature")
           PY
       - name: Run Rust unit and integration tests
         run: cargo test --locked --workspace --all-targets --all-features

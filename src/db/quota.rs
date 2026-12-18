@@ -3,10 +3,10 @@
 //! Shared accounting for net growth since migration. All mutations use the
 //! report/maintenance transaction and its cross-process database lock.
 use super::{Tx, O};
-use crate::sqlx::{self, Row};
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use sqlx::Row;
 
 #[derive(Clone)]
 pub(super) struct Quota {

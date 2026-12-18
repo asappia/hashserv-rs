@@ -7,14 +7,11 @@
 //! existence check searches across methods.
 
 mod quota;
-use crate::{
-    field,
-    sqlx::{self, any::AnyPoolOptions, Any, AnyPool, Row, Transaction},
-    valid,
-};
+use crate::{field, valid};
 use anyhow::{ensure, Result};
 use chrono::Utc;
 use serde_json::{json, Value};
+use sqlx::{any::AnyPoolOptions, Any, AnyPool, AssertSqlSafe, Row, Transaction};
 use std::time::Duration;
 
 /// Columns accepted for filtering task mappings.
@@ -152,7 +149,8 @@ impl Db {
             ("hs_devices","username TEXT NOT NULL UNIQUE, subject TEXT NOT NULL, label TEXT NOT NULL, verifier TEXT NOT NULL, expires BIGINT NOT NULL, revoked BIGINT NOT NULL DEFAULT 0, last_used BIGINT NOT NULL DEFAULT 0"),
             ("hs_audit","subject TEXT NOT NULL, action TEXT NOT NULL, username TEXT NOT NULL, at_time BIGINT NOT NULL")
         ] {
-            sqlx::query(&format!("CREATE TABLE IF NOT EXISTS {table} (id {id}, {fields})")).execute(&mut *tx).await?;
+            // All identifiers and column definitions above are static schema literals.
+            sqlx::query(AssertSqlSafe(format!("CREATE TABLE IF NOT EXISTS {table} (id {id}, {fields})"))).execute(&mut *tx).await?;
         }
         for sql in [
             "CREATE TABLE IF NOT EXISTS hs_lifecycle (subject TEXT PRIMARY KEY REFERENCES hs_grants(subject), since BIGINT NOT NULL, changes BIGINT NOT NULL)",
@@ -195,11 +193,12 @@ impl Db {
         } else {
             "CREATE VIEW IF NOT EXISTS"
         };
-        sqlx::query(&format!(
+        // The view prefix is selected from two static dialect alternatives.
+        sqlx::query(AssertSqlSafe(format!(
             "{view} hs_hash_stats AS SELECT COUNT(*) AS mappings, COUNT(DISTINCT unihash) AS unihashes,
              COUNT(DISTINCT method) AS methods, (SELECT COUNT(*) FROM outhashes_v2) AS outputs
              FROM unihashes_v3"
-        ))
+        )))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -241,7 +240,8 @@ impl Db {
         let sql = format!(
             r#"SELECT CAST(o.id AS BIGINT) AS id,o.method,o.taskhash,o.outhash,CAST(o.created AS TEXT) AS created,o.owner,o."PN",o."PV",o."PR",o.task,o.outhash_siginfo{extra} FROM outhashes_v2 o{join} WHERE o.method=$1 AND o.{key}=$2 ORDER BY o.created,o.id LIMIT 1"#
         );
-        let Some(r) = sqlx::query(&sql)
+        // The key, join and extra columns are selected exclusively from literals.
+        let Some(r) = sqlx::query(AssertSqlSafe(sql))
             .bind(m)
             .bind(k)
             .fetch_optional(&self.pool)
@@ -323,7 +323,8 @@ impl Db {
             let sql = format!(
                 r#"INSERT INTO outhashes_v2(method,taskhash,outhash,created,owner,"PN","PV","PR",task,outhash_siginfo) VALUES($1,$2,$3,{date},$5,$6,$7,$8,$9,$10) ON CONFLICT(method,taskhash,outhash) DO NOTHING RETURNING CAST(id AS BIGINT)"#
             );
-            let mut q = sqlx::query_scalar::<_, i64>(&sql)
+            // The only interpolation is the static dialect-specific date expression.
+            let mut q = sqlx::query_scalar::<_, i64>(AssertSqlSafe(sql))
                 .bind(m)
                 .bind(t)
                 .bind(o)
@@ -369,7 +370,8 @@ impl Db {
         if op == "get-db-usage" {
             let mut usage = json!({});
             for table in ["config", "users", "unihashes_v3", "outhashes_v2"] {
-                let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+                // Table names come exclusively from the fixed array above.
+                let n: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
                     .fetch_one(&self.pool)
                     .await?;
                 usage[table] = json!({"rows":n});
@@ -429,7 +431,8 @@ impl Db {
                 } else {
                     "julianday(created)<julianday($1)"
                 };
-                count=sqlx::query(&format!("DELETE FROM outhashes_v2 WHERE {cmp} AND NOT EXISTS(SELECT 1 FROM unihashes_v3 u WHERE u.method=outhashes_v2.method AND u.taskhash=outhashes_v2.taskhash)")).bind(limit.to_rfc3339()).execute(&mut *tx).await?.rows_affected();
+                // cmp is one of two static SQL fragments; the timestamp remains bound.
+                count=sqlx::query(AssertSqlSafe(format!("DELETE FROM outhashes_v2 WHERE {cmp} AND NOT EXISTS(SELECT 1 FROM unihashes_v3 u WHERE u.method=outhashes_v2.method AND u.taskhash=outhashes_v2.taskhash)"))).bind(limit.to_rfc3339()).execute(&mut *tx).await?.rows_affected();
             }
             "remove" | "gc-mark" => {
                 let filters = d["where"]
@@ -463,7 +466,9 @@ impl Db {
                         format!("DELETE FROM {table}")
                     };
                     let sql = format!("{action} WHERE {}", cond.join(" AND "));
-                    let mut q = sqlx::query(&sql);
+                    // Table and column names come from U/O and fixed table literals;
+                    // placeholders are generated indices, while every filter value is bound.
+                    let mut q = sqlx::query(AssertSqlSafe(sql));
                     for a in args {
                         q = q.bind(a);
                     }

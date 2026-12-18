@@ -198,7 +198,7 @@ async fn quota_counts_utf8_bytes_and_rolls_back_a_global_rejection() -> Result<(
     for name in ["hs_charges", "hs_usage", "unihashes_v3", "outhashes_v2"] {
         let sql = format!("SELECT COUNT(*) FROM {name}");
         assert_eq!(
-            sqlx::query_scalar::<_, i64>(&sql)
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
                 .fetch_one(&db.pool)
                 .await?,
             0
