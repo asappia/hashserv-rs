@@ -6,7 +6,7 @@
 //! identity. A managed writer must pass both the endpoint policy and a fresh
 //! transactional check of its device, grant, scope and Publisher role.
 
-use crate::{field, App};
+use crate::{field, sqlx, sqlx::Row, App};
 use anyhow::{ensure, Context, Result};
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -17,7 +17,6 @@ use hmac::{Hmac, Mac};
 use rand::{rngs::OsRng, RngCore};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::Row;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 

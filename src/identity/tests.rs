@@ -194,15 +194,19 @@ async fn discovery_binds_metadata_to_the_configured_issuer() -> Result<()> {
 
 // Each test process signs its own short-lived ID tokens. No credentials on disk.
 pub(crate) async fn signer(id: &mut Identity) -> Result<impl Fn(Value) -> Result<()>> {
-    use jsonwebtoken::{encode, EncodingKey, Header};
-    use rsa::{pkcs1::EncodeRsaPrivateKey, traits::PublicKeyParts, RsaPrivateKey};
+    use aws_lc_rs::{
+        rand::SystemRandom,
+        rsa::{KeyPair, KeySize, PublicKeyComponents},
+        signature::{KeyPair as _, RSA_PKCS1_SHA256},
+    };
     use std::sync::OnceLock;
-    static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
-    let key = KEY.get_or_init(|| RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap());
+    static KEY: OnceLock<KeyPair> = OnceLock::new();
+    let key = KEY.get_or_init(|| KeyPair::generate(KeySize::Rsa2048).unwrap());
+    let public = PublicKeyComponents::<Vec<u8>>::from(key.public_key());
     let keys = json!({"keys":[{
         "kid":"test","kty":"RSA","use":"sig",
-        "n":URL_SAFE_NO_PAD.encode(key.n().to_bytes_be()),
-        "e":URL_SAFE_NO_PAD.encode(key.e().to_bytes_be())
+        "n":URL_SAFE_NO_PAD.encode(public.n),
+        "e":URL_SAFE_NO_PAD.encode(public.e)
     }]});
     let token = Arc::new(Mutex::new(String::new()));
     let issued = token.clone();
@@ -215,11 +219,21 @@ pub(crate) async fn signer(id: &mut Identity) -> Result<impl Fn(Value) -> Result
     let root = serve(routes).await?;
     id.keys = root.join("keys")?;
     id.token = root.join("token")?;
-    let signing = EncodingKey::from_rsa_der(key.to_pkcs1_der()?.as_bytes());
-    let mut header = Header::new(Algorithm::RS256);
-    header.kid = Some("test".into());
+    let header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(
+        &json!({"alg":"RS256","typ":"JWT","kid":"test"}),
+    )?);
     Ok(move |claims| {
-        *token.lock().unwrap() = encode(&header, &claims, &signing)?;
+        let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?);
+        let message = format!("{header}.{payload}");
+        let mut signature = vec![0; key.public_key().modulus_len()];
+        key.sign(
+            &RSA_PKCS1_SHA256,
+            &SystemRandom::new(),
+            message.as_bytes(),
+            &mut signature,
+        )
+        .map_err(|_| anyhow::anyhow!("test JWT signing failed"))?;
+        *token.lock().unwrap() = format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature));
         Ok(())
     })
 }

@@ -10,6 +10,7 @@ use crate::{
     auth::{eq, random, verifier},
     db::{Db, Tx},
     identity::{setting, Challenge, Identity},
+    sqlx::{self, Row},
 };
 use anyhow::{ensure, Context, Result};
 use axum::{
@@ -23,7 +24,6 @@ use chrono::Utc;
 use futures_util::{stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sqlx::Row;
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},

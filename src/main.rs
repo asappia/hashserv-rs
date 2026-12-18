@@ -26,6 +26,7 @@ mod limits;
 mod portal;
 mod proxy;
 mod rpc;
+mod sqlx;
 mod wire;
 use anyhow::{ensure, Context, Result};
 use axum::{http::StatusCode, routing::get, Router};
