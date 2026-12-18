@@ -70,7 +70,12 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Reject unexpected RSA and MySQL dependencies
         run: |
-          cargo metadata --locked --format-version 1 > /tmp/hashserv-cargo-metadata.json
+          cargo metadata --locked --all-features --format-version 1 > /tmp/hashserv-cargo-metadata.json
+          # metadata can include optional resolution entries. Check the actual
+          # selected dependency/feature tree across all targets and edge kinds.
+          cargo tree --locked --workspace --all-features --target all \
+            --edges normal,build,dev --prefix none --format '{p}|{f}' \
+            > /tmp/hashserv-cargo-tree.txt
           python3 - <<'PY'
           import json
           import tomllib
@@ -80,14 +85,27 @@ jobs:
               metadata = json.load(stream)
           if any(p["name"] == "rsa" for p in locked + metadata["packages"]):
               raise SystemExit("Unexpected RustCrypto rsa dependency")
-          packages = {p["id"]: p for p in metadata["packages"]}
-          for node in metadata["resolve"]["nodes"]:
-              package = packages[node["id"]]
-              if package["name"] == "sqlx-mysql" or (
-                  package["name"] == "sqlx"
-                  and {"mysql", "mysql-rsa"} & set(node["features"])
-              ):
-                  raise SystemExit("Unexpected active MySQL driver or RSA feature")
+          seen_sqlx = False
+          seen_drivers = set()
+          with open("/tmp/hashserv-cargo-tree.txt") as stream:
+              for line in stream:
+                  package, separator, features = line.strip().partition("|")
+                  if not separator:
+                      raise SystemExit(f"Unexpected cargo tree output: {line!r}")
+                  name = package.split()[0]
+                  enabled = set(features.removesuffix(" (*)").split(","))
+                  if name in {"rsa", "sqlx-mysql"}:
+                      raise SystemExit(f"Unexpected active dependency: {line.strip()}")
+                  if name == "sqlx":
+                      seen_sqlx = True
+                      print(f"Active SQLx: {line.strip()}")
+                      if {"mysql", "mysql-rsa", "sqlx-mysql"} & enabled:
+                          raise SystemExit(f"Unexpected SQLx MySQL feature: {line.strip()}")
+                  if name in {"sqlx-postgres", "sqlx-sqlite"}:
+                      seen_drivers.add(name)
+          if not seen_sqlx or seen_drivers != {"sqlx-postgres", "sqlx-sqlite"}:
+              raise SystemExit(f"Missing required database drivers: {seen_drivers}")
+          print("RustCrypto rsa absent from lockfile and metadata; no active MySQL driver")
           PY
       - name: Run Rust unit and integration tests
         run: cargo test --locked --workspace --all-targets --all-features
